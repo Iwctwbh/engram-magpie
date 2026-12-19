@@ -1,0 +1,904 @@
+"""Local review inbox. Only accepted observations cross the ledger boundary."""
+
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+import time
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from engram.application.candidates import submit
+from engram.domain.times import normalize_ts
+from engram.dream import ai_client
+from engram.paths import outbox_root
+from engram.machine_config import managed, ledger_setting
+from engram.provenance import writer_context
+from engram.query.analysis import RetrievalConfig
+from engram.query.context import ContextPackager
+from engram.query.retrieval import RetrievalService
+
+from . import adjudication, ledger_sync, magpie, observations
+
+
+class Route(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project: str = Field(pattern=r"^[a-zA-Z0-9_一-鿿][\w.-]{0,99}$")
+    paths: list[str] = Field(default_factory=list, max_length=32)
+    remotes: list[str] = Field(default_factory=list, max_length=32)
+    keys: list[str] = Field(default_factory=list, max_length=32)
+
+
+class Options(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    routes: list[Route] = Field(default_factory=list, max_length=100)
+    reconcile: bool = False
+    correct: bool = False
+    sync_repo: str = Field(default="", max_length=160)
+    sync_minutes: int = Field(default=15, ge=5, le=1440)
+    recall: bool = False
+    digest: bool = False
+    learn: bool = False
+    buffer: bool = False
+    confirm: bool = False
+    semantic: bool = False
+    dream: bool = False
+    audit: bool = False
+    dream_hours: Literal[1, 6, 24, 168] | None = None
+    audit_hours: Literal[1, 6, 24, 168] | None = None
+    hour: int = Field(default=3, ge=0, le=23)
+    audit_hour: int | None = Field(default=None, ge=0, le=23)
+    audit_weekday: int = Field(default=6, ge=0, le=6)
+    budget: int = Field(default=600, ge=100, le=2000)
+    magpie_model: str = Field(default="", max_length=240)
+    model: str = Field(default="", max_length=120)
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def sensitive(text):
+    return bool(
+        re.search(
+            r"(?i)sk-[\w-]{10,}|gh[pousr]_\w{12,}|github_pat_|bearer\s+\S+|-----BEGIN .*KEY|"
+            r"(?:password|token|api[_ -]?key|secret|密码|密钥)\s*[:=：]\s*\S+|"
+            r"不要记住|不要保存|不记录|别记住|do not (save|remember)|don't remember",
+            text,
+        )
+    )
+
+
+class Center:
+    def __init__(self, state):
+        self.state = state
+        self.path = outbox_root(state.ledger_dir) / "center.sqlite3"
+        self.settings_path = getattr(state, "config_path", None)
+        self.lock = threading.RLock()
+        self.halt = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.error = ""
+        self.vector_lock = threading.Lock()
+        self.sync_lock = threading.Lock()
+        self.sync_thread = threading.Thread(target=self.sync_loop, daemon=True)
+        self.next_sync = 0
+        self.next_expiry = 0
+        self._ready = False
+        self._learning_epoch = 0
+
+    @contextmanager
+    def db(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            if not self._ready:
+                db.executescript("""
+                CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY,value TEXT);
+                CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY,scope TEXT,text TEXT,
+                    quote TEXT,state TEXT,created INTEGER,origin TEXT);
+                CREATE TABLE IF NOT EXISTS sources(id TEXT,session TEXT,quote TEXT,PRIMARY KEY(id,session));
+                CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,session TEXT,scope TEXT,
+                    prompt TEXT,attempt INTEGER DEFAULT 0,due INTEGER);
+                CREATE TABLE IF NOT EXISTS attributes(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TRIGGER IF NOT EXISTS clear_attributes AFTER UPDATE OF state ON inbox
+                WHEN NEW.state IN ('accepted','duplicate') BEGIN
+                    DELETE FROM attributes WHERE id=NEW.id;
+                END;
+                CREATE TABLE IF NOT EXISTS gateway_meta(
+                    stage TEXT, id TEXT, session TEXT, body TEXT, PRIMARY KEY(stage,id,session));
+                CREATE TRIGGER IF NOT EXISTS clear_job_meta AFTER DELETE ON jobs BEGIN
+                    DELETE FROM gateway_meta WHERE stage='job' AND id=OLD.id;
+                END;
+                CREATE TRIGGER IF NOT EXISTS clear_candidate_meta AFTER UPDATE OF state ON inbox
+                WHEN NEW.state IN ('accepted','duplicate') BEGIN
+                    DELETE FROM gateway_meta WHERE stage='candidate' AND id=NEW.id;
+                END;
+                CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,body TEXT);
+                CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,ts INTEGER);
+                CREATE TABLE IF NOT EXISTS activity(ts INTEGER,hit INTEGER);
+                CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, stamp TEXT, vector BLOB);
+                """)
+                self._ready = True
+            yield db
+
+    def get(self, key):
+        scoped = key in ("options", "cloud_repo") and managed(self.settings_path)
+        if scoped:
+            value = ledger_setting(self.settings_path, self.state.ledger_dir, key)
+            if value is not None:
+                return value
+        if not self.path.exists():
+            return None
+        with self.db() as db:
+            row = db.execute("SELECT value FROM settings WHERE id=?", (key,)).fetchone()
+        if scoped and row:
+            ledger_setting(self.settings_path, self.state.ledger_dir, key, row[0], initialize=True)
+            return ledger_setting(self.settings_path, self.state.ledger_dir, key)
+        return row[0] if row else None
+
+    def put(self, key, value):
+        if key in ("options", "cloud_repo") and managed(self.settings_path):
+            return ledger_setting(self.settings_path, self.state.ledger_dir, key, value)
+        with self.db() as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
+
+    def options(self):
+        saved = self.get("options")
+        if saved is None:
+            return Options(dream=True, audit=True, dream_hours=24, audit_hours=24)
+        return Options.model_validate_json(saved)
+
+    def config(self):
+        from ..api.settings import read_config
+
+        return read_config(self.state.config_path)[0]
+
+    def fixed_repo(self):
+        return "" if getattr(self.state, "space_id", "") else ledger_sync.target()
+
+    def sync_target(self):
+        return self.fixed_repo() or (self.get("cloud_repo") or "").removeprefix("magpie:")
+
+    def sync_source(self):
+        return (
+            "magpie"
+            if not self.fixed_repo() and (self.get("cloud_repo") or "").startswith("magpie:")
+            else "manual"
+        )
+
+    def configure(self, opt):
+        with self.lock:
+            if opt.sync_repo and opt.sync_repo != self.sync_target():
+                raise ValueError("仅允许同步到服务端指定的 GitHub 仓库")
+            if opt.correct and not opt.reconcile:
+                raise ValueError("先开启语义去重与冲突检测")
+            if len({r.project for r in opt.routes}) != len(opt.routes):
+                raise ValueError("同一项目的路径请合并到一条规则")
+            if opt.learn and opt.buffer:
+                raise ValueError("本机暂存和 AI 学习只能选一项")
+            if opt.magpie_model and opt.model:
+                raise ValueError("请只选择一个提取模型")
+            if opt.learn and not opt.magpie_model:
+                ai_client.configured(self.config())
+            if opt.semantic:
+                self.provider()
+            before = self.options()
+            if before.sync_repo != opt.sync_repo or before.sync_minutes != opt.sync_minutes:
+                self.next_sync = 0
+            for name in ("dream", "audit"):
+                hours = getattr(opt, name + "_hours")
+                if (
+                    hours
+                    and getattr(opt, name)
+                    and (not getattr(before, name) or hours != getattr(before, name + "_hours"))
+                ):
+                    self.put(name + "_since", str(time.time()))
+            self.put("options", opt.model_dump_json())
+            if (before.learn, before.magpie_model, before.model) != (
+                opt.learn,
+                opt.magpie_model,
+                opt.model,
+            ):
+                self._learning_epoch += 1
+            if not opt.semantic:
+                with self.db() as db:
+                    db.execute("DELETE FROM vectors")
+            if not (opt.learn or opt.buffer):
+                self.error = ""
+                with self.db() as db:
+                    db.execute("DELETE FROM imports WHERE id IN (SELECT id FROM jobs)")
+                    db.execute("DELETE FROM jobs")
+
+    def propose(
+        self,
+        scope,
+        text,
+        quote,
+        session,
+        manual=False,
+        origin="gateway",
+        decision=None,
+        provenance=None,
+        fields=None,
+    ):
+        text = text.strip()
+        if not text or sensitive(text + " " + quote):
+            raise ValueError("内容为空或包含敏感信息")
+        fields = fields or {}
+        window = (fields.get("valid_from"), fields.get("valid_until"))
+        mid = digest(scope, " ".join(text.split()).casefold(), *(window if any(window) else ()))
+        with self.lock:
+            if fields:
+                with self.state.snapshots.lease() as snap:
+                    old = observations.holder(snap.conn, scope, fields)
+                if old and (old[1] != text or any(window)):
+                    decision = observations.collision(old, decision)
+            with self.db() as db:
+                if (
+                    decision
+                    and decision["relation"] == "equivalent"
+                    and decision["kind"] == "pending"
+                    and db.execute(
+                        "SELECT 1 FROM inbox WHERE id=? AND state='pending' AND scope=? AND text=?",
+                        (decision["target"], scope, decision["old"]),
+                    ).fetchone()
+                ):
+                    mid = decision["target"]
+                    decision = None
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO inbox VALUES(?,?,?,?,?,?,?)",
+                    (
+                        mid,
+                        scope,
+                        text,
+                        quote,
+                        "pending",
+                        int(time.time()),
+                        "manual" if manual else origin,
+                    ),
+                )
+                if inserted.rowcount and fields:
+                    db.execute("INSERT INTO attributes VALUES(?,?)", (mid, json.dumps(fields)))
+                stored = db.execute("SELECT body FROM attributes WHERE id=?", (mid,)).fetchone()
+                needs_review = (
+                    bool(
+                        fields.get("valid_until")
+                        and fields["valid_until"] < normalize_ts(datetime.now(UTC).isoformat())
+                    )
+                    or fields.get("level") == "core"
+                    or bool(stored and json.loads(stored[0]).get("level") == "core")
+                )
+                status = db.execute("SELECT state FROM inbox WHERE id=?", (mid,)).fetchone()[0]
+                if status == "pending" and decision:
+                    if decision["relation"] == "equivalent" and decision["kind"] == "active":
+                        with self.state.snapshots.lease() as snap:
+                            if snap.conn.execute(
+                                "SELECT 1 FROM memory_nodes WHERE memory_id=? AND scope=? AND text=? AND status='active'",
+                                (decision["target"], scope, decision["old"]),
+                            ).fetchone():
+                                db.execute("UPDATE inbox SET state='duplicate' WHERE id=?", (mid,))
+                                db.execute(
+                                    "INSERT OR REPLACE INTO decisions VALUES(?,?)",
+                                    (mid, json.dumps(decision)),
+                                )
+                                return "duplicate"
+                    db.execute(
+                        "INSERT OR REPLACE INTO decisions VALUES(?,?)", (mid, json.dumps(decision))
+                    )
+                if provenance and status == "pending" and origin == "gateway" and not manual:
+                    db.execute(
+                        "INSERT OR IGNORE INTO gateway_meta VALUES('candidate',?,?,?)",
+                        (mid, session, json.dumps(provenance)),
+                    )
+                if session and status == "pending":
+                    db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, quote))
+                n = db.execute("SELECT count(*) FROM sources WHERE id=?", (mid,)).fetchone()[0]
+                conflict = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
+            if status == "pending" and needs_review:
+                return status
+            if status == "pending" and conflict:
+                if decision and decision["auto"] and self.options().correct and origin == "gateway":
+                    return self.review(mid, "auto")
+                return status
+            if manual and status == "rejected":
+                raise ValueError("已拒绝过相同内容，请在已拒绝列表恢复")
+            if status == "pending" and (
+                manual or (n >= 2 and self.options().confirm and origin != "history")
+            ):
+                return self.review(mid, "accept")
+            return status
+
+    def revise(self, mid, text):
+        """A human revision needs its own identity and explicit review."""
+        text = text.strip()
+        if not text or sensitive(text):
+            raise ValueError("内容为空或包含敏感信息")
+        with self.lock, self.db() as db:
+            row = db.execute(
+                "SELECT * FROM inbox WHERE id=? AND state='pending'", (mid,)
+            ).fetchone()
+            if not row:
+                raise ValueError("候选已处理，请刷新")
+            new_id = digest(row["scope"], " ".join(text.split()).casefold())
+            if new_id == mid:
+                raise ValueError("内容没有实质变化")
+            if db.execute("SELECT 1 FROM inbox WHERE id=?", (new_id,)).fetchone():
+                raise ValueError("修改后的内容已存在，请检查现有记录")
+            db.execute(
+                "INSERT INTO inbox VALUES(?,?,?,?,?,?,?)",
+                (new_id, row["scope"], text, text, "pending", int(time.time()), "manual"),
+            )
+            db.execute("UPDATE inbox SET state='rejected' WHERE id=?", (mid,))
+        return new_id
+
+    def review(self, mid, action):
+        with self.lock:
+            with self.db() as db:
+                row = db.execute("SELECT * FROM inbox WHERE id=?", (mid,)).fetchone()
+                if not row or row["state"] not in ("pending", "rejected"):
+                    raise ValueError("候选已处理或不存在")
+                record = db.execute("SELECT body FROM attributes WHERE id=?", (mid,)).fetchone()
+                fields = json.loads(record[0]) if record else {}
+                previous = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
+                if action not in ("accept", "replace", "auto"):
+                    status = "rejected" if action == "reject" else "pending"
+                    db.execute("UPDATE inbox SET state=? WHERE id=?", (status, mid))
+                    return status
+            if row["state"] != "pending":
+                raise ValueError("请先恢复已拒绝的候选")
+            replace = None
+            now = normalize_ts(datetime.now(UTC).isoformat())
+            if fields.get("valid_until") and fields["valid_until"] < now:
+                if action == "auto":
+                    return "pending"
+                raise ValueError("候选已过有效期，请拒绝或重新编辑")
+            if action in ("replace", "auto"):
+                if fields.get("valid_from") and fields["valid_from"] > now:
+                    if action == "auto":
+                        return "pending"
+                    raise ValueError("新记忆尚未生效，不能提前替代旧记忆")
+                if not previous:
+                    raise ValueError("缺少冲突依据")
+                replace = json.loads(previous[0])
+                if replace["kind"] != "active":
+                    raise ValueError("请先处理关联的待确认记忆")
+                with self.state.snapshots.lease() as snap:
+                    old = snap.conn.execute(
+                        "SELECT source,level,type FROM memory_nodes WHERE memory_id=? AND status='active' AND scope=? AND text=?",
+                        (replace["target"], row["scope"], replace["old"]),
+                    ).fetchone()
+                if (
+                    not old
+                    or old[1] != "normal"
+                    or old[0] != "ai_judgment"
+                    or (action == "auto" and old[2] != fields.get("type", "fact"))
+                ):
+                    if action == "auto":
+                        return "pending"
+                    raise ValueError("原记忆已变动或受保护，只可替代普通 AI 记忆")
+            # Pass attribution through the existing writer/outbox contract. A review
+            # can happen after a restart and under an entirely different model.
+            provenance = {}
+            if row["origin"] == "gateway":
+                with self.db() as db:
+                    meta = db.execute(
+                        "SELECT session,body FROM gateway_meta WHERE stage='candidate' "
+                        "AND id=? ORDER BY rowid LIMIT 2",
+                        (mid,),
+                    ).fetchall()
+                if meta:
+                    provenance = json.loads(meta[0]["body"])
+                    if len(meta) > 1:
+                        provenance["gateway_sources"] = [
+                            {"session_digest": item["session"], **json.loads(item["body"])}
+                            for item in meta
+                        ]
+            token = writer_context.set(provenance or None)
+            try:
+                status = self.commit(row, replace, fields)
+            finally:
+                writer_context.reset(token)
+            with self.db() as db:
+                db.execute("UPDATE inbox SET state=? WHERE id=?", (status, mid))
+                if status in ("accepted", "duplicate"):
+                    db.execute("UPDATE inbox SET text='',quote='' WHERE id=?", (mid,))
+                    db.execute("DELETE FROM sources WHERE id=?", (mid,))
+            return status
+
+    def commit(self, row, replace=None, fields=None):
+        fields = fields or {}
+        key = row["id"][:32]
+        eid = "ev-" + key
+        with self.state.snapshots.lease() as snap:
+            old = snap.conn.execute(
+                "SELECT status FROM memory_nodes WHERE scope=? AND text=? "
+                "AND valid_from IS ? AND valid_until IS ?",
+                (row["scope"], row["text"], fields.get("valid_from"), fields.get("valid_until")),
+            ).fetchall()
+            if old:
+                return "duplicate" if any(r[0] == "active" for r in old) else "rejected"
+            owner = observations.holder(snap.conn, row["scope"], fields)
+            if owner and (not replace or owner[0] != replace["target"]):
+                # A different pending observation might have won the key since extraction.
+                with self.db() as db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO decisions VALUES(?,?)",
+                        (
+                            row["id"],
+                            json.dumps(observations.collision(owner)),
+                        ),
+                    )
+                return "pending"
+        manual = row["origin"] == "manual"
+        with self.db() as db:
+            sources = db.execute(
+                "SELECT session,quote FROM sources WHERE id=? ORDER BY rowid LIMIT 2",
+                (row["id"],),
+            ).fetchall()
+        evidence = [
+            {
+                "evidence_id": eid + "-" + str(i),
+                "kind": "user_statement",
+                "locator": src["session"]
+                if src["session"].startswith("history:")
+                else "gateway:" + src["session"],
+                "note": src["quote"],
+            }
+            for i, src in enumerate(sources)
+        ] or [
+            {
+                "evidence_id": eid,
+                "kind": "note" if row["origin"] == "mcp" else "user_statement",
+                "locator": row["origin"] + ":" + key,
+                "note": row["quote"],
+            }
+        ]
+        fact = {
+            "memory_id": "mem-" + key,
+            "type": "fact",
+            **fields,
+            "status": "active",
+            "text": row["text"],
+            "scope": row["scope"],
+            "source": "user_explicit" if manual else "ai_judgment",
+            "evidence_ids": [e["evidence_id"] for e in evidence],
+            "recorded_at": datetime.fromtimestamp(row["created"], UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+        }
+        if fields:
+            fact["lifecycle"] = "engram-center"
+        changes = []
+        if replace:
+            fact["supersedes"] = [replace["target"]]
+            changes = [
+                {
+                    "kind": "supersede",
+                    "payload": {
+                        "target": replace["target"],
+                        "reason": "Evidence-backed correction",
+                        "evidence_ids": fact["evidence_ids"],
+                    },
+                },
+                {
+                    "kind": "edge_upsert",
+                    "payload": {
+                        "src": fact["memory_id"],
+                        "dst": replace["target"],
+                        "relation": "supersedes",
+                    },
+                },
+            ]
+        result = submit(
+            self.state.ledger_dir,
+            [
+                *[{"kind": "evidence_upsert", "payload": e} for e in evidence],
+                *changes[:1],  # Release the old semantic key before installing its replacement.
+                {"kind": "memory_upsert", "payload": fact},
+                *changes[1:],
+            ],
+            actor="engram-center",
+            derived_root=self.state.derived_root,
+        )
+        if result["pending"]:
+            return "queued"
+        if len(result["committed"]) != len(evidence) + 1 + len(changes):
+            raise ValueError("写入未确认")
+        self.state.snapshots.refresh()
+        return "accepted"
+
+    def enqueue(self, scope, prompt, session, *, history=False, provenance=None):
+        if not prompt.strip() or sensitive(prompt):
+            return "skipped"
+        key = digest(scope, prompt, session)
+        with self.lock:
+            opt = self.options()
+            if not opt.learn and (history or not opt.buffer):
+                return "disabled"
+            with self.db() as db:
+                db.execute("DELETE FROM seen WHERE ts<?", (time.time() - 86400,))
+                if db.execute("SELECT 1 FROM jobs WHERE id=?", (key,)).fetchone():
+                    return "duplicate"
+                if history and db.execute("SELECT 1 FROM imports WHERE id=?", (key,)).fetchone():
+                    return "duplicate"
+                if db.execute("SELECT 1 FROM seen WHERE id=?", (key,)).fetchone():
+                    return "duplicate"
+                if db.execute("SELECT count(*) FROM jobs").fetchone()[0] >= 500:
+                    return "full"
+                if history:
+                    db.execute("INSERT OR IGNORE INTO imports VALUES(?)", (key,))
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO jobs(id,session,scope,prompt,due) VALUES(?,?,?,?,?)",
+                    (key, session, scope, prompt, int(time.time())),
+                )
+                if inserted.rowcount and provenance and not history:
+                    db.execute(
+                        "INSERT INTO gateway_meta VALUES('job',?,?,?)",
+                        (key, session, json.dumps(provenance)),
+                    )
+        return "queued"
+
+    def extract(self, job, opt, *, epoch=None):
+        config = (
+            magpie.connection(opt.magpie_model)
+            if opt.magpie_model
+            else ai_client.configured(self.config())
+        )
+        if opt.model:
+            config["model"] = opt.model
+        config.setdefault("timeout", 20)
+        doc, _ = ai_client.chat(
+            config,
+            [
+                {
+                    "role": "system",
+                    "content": observations.PROMPT,
+                },
+                {"role": "user", "content": job["prompt"]},
+            ],
+        )
+        with self.db() as db:
+            imported = bool(db.execute("SELECT 1 FROM imports WHERE id=?", (job["id"],)).fetchone())
+            meta = db.execute(
+                "SELECT body FROM gateway_meta WHERE stage='job' AND id=?", (job["id"],)
+            ).fetchone()
+        if not isinstance(doc.get("facts"), list):
+            raise TypeError("Invalid facts response")
+        for item in doc["facts"][:3]:
+            try:
+                text, quote, fields = observations.parse(item, job["scope"], job["prompt"])
+            except (ValueError, OverflowError):
+                continue
+            if (epoch is not None and epoch != self._learning_epoch) or not self.options().learn:
+                return
+            decision = (
+                adjudication.classify(self, config, opt, job["scope"], text, quote, fields)
+                if opt.reconcile
+                else None
+            )
+            with self.lock:
+                if (
+                    (epoch is not None and epoch != self._learning_epoch)
+                    or not self.options().learn
+                    or not self.exists(job["id"])
+                ):
+                    return
+                self.propose(
+                    job["scope"],
+                    text,
+                    quote,
+                    ("history:" + job["session"])
+                    if imported and job["session"]
+                    else job["session"],
+                    origin="history" if imported else "gateway",
+                    decision=decision,
+                    fields=fields,
+                    provenance=json.loads(meta[0]) if meta and not imported else None,
+                )
+
+    def sync_now(self, *, automatic=False):
+        if not self.sync_lock.acquire(blocking=False):
+            raise ValueError("同步正在运行")
+        try:
+            opt = self.options()
+            self.next_sync = time.monotonic() + opt.sync_minutes * 60
+            if not opt.sync_repo:
+                raise ValueError("同步未开启")
+            if not self.fixed_repo() and self.sync_target() == opt.sync_repo:
+                from . import cloud
+
+                with (
+                    cloud.for_space(self.state),
+                    cloud.credentials(self.sync_source(), opt.sync_repo) as cfg,
+                ):
+                    if cfg:
+                        self.next_sync = time.monotonic() + (
+                            cfg.minutes * 60 if cfg.minutes > 0 else 60
+                        )
+                        if automatic and cfg.minutes < 0:
+                            return
+                    result = cloud.exchange(self.state.ledger_dir, opt.sync_repo)
+            elif getattr(self.state, "space_id", ""):
+                raise ValueError("当前用户尚未授权此仓库")
+            else:
+                result = ledger_sync.sync(self.state.ledger_dir, opt.sync_repo)
+            if result["pulled"]:
+                self.state.snapshots.refresh()
+            self.put("sync_status", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
+            self.put("sync_time", str(int(time.time())))
+            return result
+        except Exception as exc:
+            reason = (
+                str(exc)
+                if type(exc) is ledger_sync.SyncError
+                else "同步失败，请检查权限、网络和账本完整性"
+            )
+            self.put("sync_status", reason)
+            raise ValueError(reason) from exc
+        finally:
+            self.sync_lock.release()
+
+    def sync_loop(self):
+        while not self.halt.wait(8):
+            try:
+                if time.monotonic() >= self.next_sync and self.options().sync_repo:
+                    self.sync_now(automatic=True)
+            except (ValueError, OSError, sqlite3.Error):
+                continue
+
+    def exists(self, key):
+        with self.db() as db:
+            return db.execute("SELECT 1 FROM jobs WHERE id=?", (key,)).fetchone()
+
+    def expire_due(self, now):
+        """Record retirement without deleting evidence. Retrieval also checks exact validity."""
+        stamp = normalize_ts(now.isoformat())
+        with self.lock:
+            with self.state.snapshots.lease() as snap:
+                rows = snap.conn.execute(
+                    """SELECT memory_id, payload_json FROM memory_nodes
+                       WHERE status='active' AND source='ai_judgment' AND level!='locked'
+                       AND valid_until IS NOT NULL AND valid_until < ?
+                       AND json_extract(payload_json,'$.lifecycle')='engram-center'
+                       ORDER BY valid_until,memory_id LIMIT 20""",
+                    (stamp,),
+                ).fetchall()
+            if not rows:
+                return
+            events = [
+                {
+                    "kind": "status_change",
+                    "payload": {
+                        "memory_id": mid,
+                        "from": "active",
+                        "to": "expired",
+                        "reason": "valid_until elapsed",
+                        "evidence_ids": json.loads(body)["evidence_ids"],
+                    },
+                }
+                for mid, body in rows
+            ]
+            result = submit(
+                self.state.ledger_dir,
+                events,
+                actor="engram-expiry",
+                derived_root=self.state.derived_root,
+            )
+            if result["committed"] or result["duplicate"]:
+                self.state.snapshots.refresh()
+
+    def tick(self):
+        with self.lock:
+            opt = self.options()
+            epoch = self._learning_epoch
+        now = datetime.now(UTC).astimezone()
+        if time.monotonic() >= self.next_expiry:
+            self.next_expiry = time.monotonic() + 60
+            self.expire_due(now)
+        with self.db() as db:
+            pending = db.execute("SELECT id FROM inbox WHERE state='queued'").fetchall()
+            if pending:
+                with self.state.snapshots.lease() as snap:
+                    for row in pending:
+                        if snap.conn.execute(
+                            "SELECT 1 FROM memory_nodes WHERE memory_id=?", ("mem-" + row[0][:32],)
+                        ).fetchone():
+                            db.execute(
+                                "UPDATE inbox SET state='accepted',text='',quote='' WHERE id=?",
+                                (row[0],),
+                            )
+                            db.execute("DELETE FROM sources WHERE id=?", (row[0],))
+        # Keep old calendar schedules until a frequency is explicitly selected.
+        audit_hour = opt.hour if opt.audit_hour is None else opt.audit_hour
+        for name, enabled, hours, calendar_due in (
+            (
+                "audit",
+                opt.audit,
+                opt.audit_hours,
+                now.weekday() == opt.audit_weekday and now.hour == audit_hour,
+            ),
+            ("dream", opt.dream, opt.dream_hours, now.hour == opt.hour),
+        ):
+            if not enabled:
+                continue
+            with self.lock:
+                if opt != self.options():
+                    break
+                if hours:
+                    since = self.get(name + "_since")
+                    if not since:
+                        self.put(name + "_since", str(time.time()))
+                        continue
+                    if time.time() - float(since) < hours * 3600:
+                        continue
+                elif not calendar_due or self.get(name) == str(now.date()):
+                    continue
+                if any(
+                    j.get()["status"] in j.busy_states
+                    for j in (self.state.dream_job, self.state.deepdream_job)
+                ):
+                    break
+                job = self.state.deepdream_job if name == "audit" else self.state.dream_job
+                job.start(backend=self.config().get("embed_backend"))
+                if hours:
+                    self.put(name + "_since", str(time.time()))
+                self.put(name, now.strftime("%Y-%m-%d %H:%M") if hours else str(now.date()))
+                break
+        if not (opt.learn or opt.buffer):
+            return
+        with self.db() as db:
+            expired = time.time() - 86400
+            db.execute(
+                "DELETE FROM imports WHERE id IN (SELECT id FROM jobs WHERE due<?)", (expired,)
+            )
+            db.execute("DELETE FROM jobs WHERE due<?", (expired,))
+            if not opt.learn:
+                return
+            job = db.execute(
+                "SELECT * FROM jobs WHERE attempt<3 AND due<=? ORDER BY due LIMIT 1", (time.time(),)
+            ).fetchone()
+        if job:
+            with self.lock:
+                if epoch != self._learning_epoch or not self.exists(job["id"]):
+                    return
+            try:
+                self.extract(job, opt, epoch=epoch)
+            except Exception:
+                with self.lock, self.db() as db:
+                    if epoch != self._learning_epoch:
+                        return
+                    db.execute(
+                        "UPDATE jobs SET attempt=attempt+1,due=? WHERE id=?",
+                        (int(time.time()) + 30 * (job["attempt"] + 1), job["id"]),
+                    )
+                raise
+            # Never acknowledge a response after the user paused learning,
+            # even when they already resumed it before the model returned.
+            with self.lock, self.db() as db:
+                if epoch != self._learning_epoch:
+                    return
+                db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (job["id"], int(time.time())))
+                db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+            self.error = ""
+
+    def loop(self):
+        while not self.halt.wait(4):
+            if self.path.exists():
+                try:
+                    self.tick()
+                except Exception as exc:  # noqa: BLE001 - isolate scheduled work
+                    self.error = type(exc).__name__
+
+    def provider(self):
+        from engram.embed.backends import ApiBackend, Qwen3Backend
+
+        config = self.config()
+        if config.get("embed_backend") == "api":
+            return ApiBackend(config)
+        if config.get("embed_backend") == "qwen3-gguf":
+            return Qwen3Backend()
+        raise ValueError("请在设置中选择 API 或本地 Qwen3 向量模型")
+
+    def vectors(self, conn, query, limit, allowed):
+        import numpy as np
+
+        if not allowed or not self.vector_lock.acquire(blocking=False):
+            return []
+        try:
+            provider = self.provider()
+            version = provider.digest()
+            with self.db() as db:
+                cache = {
+                    r["id"]: r for r in db.execute("SELECT * FROM vectors") if r["id"] in allowed
+                }
+            vectors = {}
+            missing = []
+            for key, text in conn.execute(
+                "SELECT memory_id,text FROM memory_nodes WHERE status='active'"
+            ):
+                if key not in allowed or sensitive(text):
+                    continue
+                stamp = digest(version, text)
+                if key in cache and cache[key]["stamp"] == stamp:
+                    vectors[key] = np.frombuffer(cache[key]["vector"], dtype=np.float32)
+                elif len(missing) < 32:
+                    missing.append((key, text, stamp))
+            if missing:
+                values = provider.embed_documents([m[1] for m in missing])
+                with self.db() as db:
+                    for (key, _, stamp), v in zip(missing, values, strict=True):
+                        vectors[key] = np.asarray(v, dtype=np.float32)
+                        db.execute(
+                            "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
+                            (key, stamp, vectors[key].tobytes()),
+                        )
+            if not vectors:
+                return []
+            q = provider.embed_query(query)
+            q = q / max(float(np.linalg.norm(q)), 1e-9)
+            hits = [
+                (float(v @ q) / max(float(np.linalg.norm(v)), 1e-9), key)
+                for key, v in vectors.items()
+            ]
+            return sorted((pair for pair in hits if pair[0] >= 0.4), reverse=True)[:limit]
+        finally:
+            self.vector_lock.release()
+
+    def search(self, query, scope=None, *, gateway=False):
+        opt = self.options()
+        if sensitive(query) or not query.strip():
+            return {"items": [], "context": ""}
+        with self.state.snapshots.lease() as snap:
+            service = RetrievalService(
+                snap.conn, config=RetrievalConfig(strategy="trigram-or", validity_mode="at")
+            )
+            filters = {"statuses": ("active",), "scopes": [scope] if scope else None}
+            hook = None
+            if opt.semantic:
+
+                def hook(q, k, allowed):
+                    return self.vectors(snap.conn, q, k, allowed)
+
+            trace = service.retrieve(query, limit=12, vector_hook=hook, **filters)
+            allowed = service.allowed_ids(**filters)
+            # Keep the operating cost of lexical recall proportional to the hit set.
+            items = list(trace["fused"])
+            if gateway and opt.digest:
+                pinned = []
+                for mid, payload in snap.conn.execute(
+                    "SELECT memory_id,payload_json FROM memory_nodes "
+                    "WHERE status='active' AND level IN ('core','locked') AND scope=? "
+                    "ORDER BY level='locked' DESC,sequence DESC",
+                    (scope,),
+                ):
+                    if mid in allowed:
+                        item = json.loads(payload)
+                        if not sensitive(item["text"]):
+                            pinned.append(item)
+                            if len(pinned) == 3:
+                                break
+                keys = {r["memory_id"] for r in pinned}
+                items = pinned + [r for r in items if r["memory_id"] not in keys]
+            rows = {
+                r["memory_id"]
+                for r in items
+                if r["memory_id"] in allowed and not sensitive(r.get("text", ""))
+            }
+            packed = ContextPackager(snap.conn, as_of=service.as_of).package(
+                items,
+                query=query,
+                budget_tokens=opt.budget,
+                detail="compact",
+                max_results=5,
+                allowed_ids=set(rows),
+            )
+            ids = [r["memory_id"] for r in packed["items"] if r["memory_id"] in rows]
+        with self.db() as db:
+            db.execute("INSERT INTO activity VALUES(?,?)", (int(time.time()), int(bool(ids))))
+            db.execute("DELETE FROM activity WHERE ts<?", (time.time() - 90 * 86400,))
+        return {"items": ids, "context": packed["markdown"] if ids else ""}

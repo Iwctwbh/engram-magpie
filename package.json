@@ -1,0 +1,23 @@
+{
+  "name": "engram-lattice-magpie",
+  "version": "0.9.4",
+  "private": true,
+  "magpie": {
+    "hooks": "./engram.hooks.mjs",
+    "options": {
+      "gatewayTimeoutMs": 8000,
+      "port": 8321,
+      "proxyMode": "inherit",
+      "proxyUrl": ""
+    },
+    "page": {
+      "title": "Engram",
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 8321,
+        "option": "port"
+      }
+    }
+  }
+}

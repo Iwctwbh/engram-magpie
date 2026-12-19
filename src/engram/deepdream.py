@@ -1,0 +1,66 @@
+"""Compatibility facade (P3a): canonical home is engram.dream.audit /
+publish_recovery / runs. Re-exports the legacy engram.deepdream surface;
+new code should import the dream package directly.
+"""
+from engram.dream.audit import (
+    _SEVERITY_ORDER,
+    AUDIT_VERSION,
+    FINDING_CAP,
+    SEVERITIES,
+    Finding,
+    _audit_core,
+    _cap_findings,
+    _resolve_as_of,
+    acceptance_audit,
+    baseline_audit,
+    connectivity_audit,
+    diff_baselines,
+    render_report_md,
+    resolve_as_of,
+    similarity_audit,
+    structure_audit,
+    temporal_audit,
+)
+from engram.dream.publish_recovery import (
+    _flip_pointer,
+    _package_id,
+    _publish_failure,
+    _receipt_event,
+    _receipt_for_run,
+    _receipt_in_ledger,
+    _verify_package_file,
+    complete_pending_publish,
+    recover_pending_deepdream,
+)
+from engram.dream.runs import run_audit, run_consolidate
+
+__all__ = [
+    "AUDIT_VERSION",
+    "FINDING_CAP",
+    "SEVERITIES",
+    "_SEVERITY_ORDER",
+    "Finding",
+    "_audit_core",
+    "_cap_findings",
+    "_flip_pointer",
+    "_package_id",
+    "_publish_failure",
+    "_receipt_event",
+    "_receipt_for_run",
+    "_receipt_in_ledger",
+    "_resolve_as_of",
+    "_verify_package_file",
+    "acceptance_audit",
+    "baseline_audit",
+    "complete_pending_publish",
+    "connectivity_audit",
+    "diff_baselines",
+    "recover_pending_deepdream",
+    "render_report_md",
+    "resolve_as_of",
+    "run_audit",
+    "run_consolidate",
+    "similarity_audit",
+    "structure_audit",
+    "temporal_audit",
+]
