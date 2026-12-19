@@ -343,7 +343,7 @@
     } finally { area.remove(); }
   }
   $("copy").onclick = async () => {
-    const text = ["Engram 0.9.7", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
+    const text = ["Engram 0.9.8", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
     try {
       await copyText(text);
       $("notice").textContent = "已复制诊断信息。";
