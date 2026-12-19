@@ -1,9 +1,10 @@
 import {fileURLToPath} from "node:url";
-import {existsSync,readFileSync,writeFileSync,renameSync,unlinkSync} from "node:fs";
+import {existsSync,readFileSync} from "node:fs";
 import { spawn } from "node:child_process";
 import { readFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
+import {report} from "./diagnostics.mjs";
 
 const dir = join(homedir(), ".config", "engram");
 const setup=fileURLToPath(new URL("./bootstrap.mjs",import.meta.url));
@@ -13,17 +14,29 @@ const repository = existsSync(fileURLToPath(new URL("../../src/engram_web/app.py
 const packaged = existsSync(setup) && (bundled || (repository && !!process.versions.bun &&
   !process.env.ENGRAM_BRIDGE_TOKEN && !process.env.ENGRAM_SMOKE_CHILD));
 const launch=(auto,args,opts)=>spawn(auto.python,["-I","-B",...(packaged?[entry]:["-m","engram_web.local_magpie"]),...args],opts);
-function publishPageStatus(value){
+function isEngramSpec(spec){
+  if(typeof spec !== "string") return false;
+  if(spec.toLowerCase().includes("engram")) return true;
+  if(!isAbsolute(spec)) return false;
+  try {
+    const manifest=JSON.parse(readFileSync(join(spec,"package.json"),"utf8"));
+    return manifest.name === "engram-lattice-magpie";
+  } catch { return false; }
+}
+function pluginOptions(){
   try{
-    const file=join(dir,"..","magpie","plugins.json");
-    const data=JSON.parse(readFileSync(file,"utf8"));
-    const item=(data.plugins||[]).find(p=>p.options && (p.spec||"").includes("engram"));
-    if(!item)return;
-    item.options={...(item.options||{}),engramStatus:{...value,time:new Date().toISOString()}};
-    const serialized=JSON.stringify(data,null,2)+"\n";
-    if(process.platform==="win32") writeFileSync(file,serialized,{mode:0o600});
-    else { const temp=file+"."+process.pid+".tmp"; writeFileSync(temp,serialized,{mode:0o600,flag:"wx"}); renameSync(temp,file); }
-  }catch{}
+    const data=JSON.parse(readFileSync(join(dir,"..","magpie","plugins.json"),"utf8"));
+    const item=(data.plugins||[]).find(p=>isEngramSpec(p.spec));
+    return item?.options && typeof item.options === "object" ? item.options : {};
+  }catch{return {};}
+}
+function hookStatus(stage,message="",metadata={}) {
+  try {
+    const options=pluginOptions();
+    const proxyMode=["manual","off","inherit"].includes(options.proxyMode) ? options.proxyMode : "inherit";
+    const proxyNames=["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"];
+    report(stage,message,{proxyMode,proxyConfigured:proxyNames.some(name=>Boolean(process.env[name])),...metadata});
+  } catch {}
 }
 async function read(name) {
   try {
@@ -47,38 +60,61 @@ async function running() {
 
 let starting;
 let retryAfter = 0;
+let announcedReady = "";
+let repairing;
+let repairAfter = 0;
+async function repairPair(auto){
+  if(!packaged || !auto?.panelKey || pluginOptions().panelKey === auto.panelKey || Date.now() < repairAfter) return;
+  repairAfter = Date.now() + 15000;
+  if(repairing) return;
+  repairing = new Promise(resolve => {
+    const child=spawn(auto.python,["-I","-B",entry,"--repair-pair"],{
+      cwd:dir,windowsHide:true,detached:true,stdio:"ignore",env:{...process.env}
+    });
+    child.once("error",()=>resolve());
+    child.once("exit",()=>resolve());
+    child.unref();
+  }).finally(()=>{ repairing=undefined; });
+  await repairing;
+}
 async function start(auto) {
   if (Date.now() < retryAfter || (!packaged && (typeof auto.python !== "string" || !isAbsolute(auto.python)))) return;
   retryAfter = Date.now() + 6000;
-  publishPageStatus({stage:"starting-bootstrap",proxyMode:"读取插件代理设置"});
+  hookStatus("starting-bootstrap","读取插件代理设置");
   try {
     if (packaged) await mkdir(dir,{recursive:true,mode:0o700});
+    const setupOptions=pluginOptions();
     const child = packaged ? spawn(process.execPath,[setup],{
-      cwd:dir,windowsHide:true,detached:true,stdio:"ignore"
+      cwd:dir,windowsHide:true,detached:true,stdio:"ignore",
+      env:{...process.env,ENGRAM_SETUP_OPTIONS:JSON.stringify({
+        proxyMode:setupOptions.proxyMode || "inherit", proxyUrl:setupOptions.proxyUrl || ""
+      })}
     }) : launch(auto, ["--auto"], {
       cwd: dir, windowsHide: true, detached: true, stdio: "ignore",
     });
     let failed = false;
-    child.once("error", (error) => { failed = true; publishPageStatus({stage:"bootstrap-spawn-failed",error:String(error?.message||error)}); });
+    let local;
+    child.once("error", (error) => { failed = true; hookStatus("bootstrap-spawn-failed",String(error?.message||error)); });
     child.unref();
     const deadline = Date.now() + 5000;
     while (!failed && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 75));
-      const local = await running();
+      local = await running();
       if (local) {
         retryAfter = 0;
         return local;
       }
     }
-    if (!local && !failed) publishPageStatus({stage:"bootstrap-timeout",error:"bootstrap 已启动，但 5 秒内没有登记本地服务"});
+    if (!local && !failed) hookStatus("waiting-for-service","bootstrap 已启动，正在准备 Python 环境");
   } catch {
-    publishPageStatus({stage:"bootstrap-launch-failed",error:"无法启动 bootstrap.mjs"});
+    hookStatus("bootstrap-launch-failed","无法启动 bootstrap.mjs");
     return;
   }
 }
 
 async function ensureLocal(ctx, query) {
   const auto = await read("magpie-auto.json");
+  void repairPair(auto).catch(() => {});
   let local = await running();
   if (!local && (auto?.profile || packaged)) {
     if (auto?.profile && ctx?.state && !ctx.state.engram) {
@@ -99,12 +135,22 @@ async function ensureLocal(ctx, query) {
 
 // Prewarm on plugin import. Also check on each request and successful reply.
 if (packaged || process.env.ENGRAM_SMOKE_CHILD) {
-  publishPageStatus({stage:packaged?"hook-loaded":"hook-not-packaged",error:packaged?"":"当前插件不是可自动初始化的发行包"});
-  void ensureLocal().catch(() => {});
+  hookStatus(packaged?"hook-loaded":"hook-not-packaged",packaged?"":"当前插件不是可自动初始化的发行包");
+  const monitor=async()=>{
+    const local=await ensureLocal().catch(() => undefined);
+    if(local) {
+      const marker=String(local.pid)+":"+String(local.port);
+      if(marker!==announcedReady) {
+        announcedReady=marker;
+        hookStatus("ready","记忆服务已登记",{port:local.port});
+      }
+    }
+  };
+  void monitor();
   // Keep retrying after bootstrap failures. The setup page can change the
   // proxy option after the first attempt, so a restart of Magpie should not
   // be required just to apply the new setting.
-  if (packaged) setInterval(() => ensureLocal().catch(() => {}), 5000);
+  if (packaged) setInterval(() => monitor(), 5000);
 }
 
 async function connection(ctx, query) {
@@ -202,7 +248,7 @@ async function bridge(operation, text, ctx, { port, token }) {
 }
 
 export async function onRequest(body, ctx) {
-  if (typeof ctx.query !== "string") return;
+  if (!ctx || typeof ctx.query !== "string") return;
   const query = ctx.query.trim();
   if (!query || query.length > 4000 || query.includes("[engram-context]") || query.includes("[engram-internal]"))
     return;
@@ -265,7 +311,7 @@ export async function onRequest(body, ctx) {
 }
 
 export async function onResponse(_reply, ctx) {
-  if (!ctx.success || !ctx.state?.engram || !allowedKey(ctx) ||
+  if (!ctx?.success || !ctx.state?.engram || !allowedKey(ctx) ||
       ctx.key.id !== ctx.state.engramKey || ctx.key.name !== ctx.state.engramMetadata?.key_name) return;
   try {
     const config = await connection(ctx, ctx.state.engram);

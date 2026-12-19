@@ -1,6 +1,65 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>Engram · 记忆中心</title>
-<style>body{color-scheme:dark light;font:15px system-ui;margin:36px}button{padding:8px 16px}.diag{margin-top:18px;max-width:720px;padding:12px;border:1px solid #555;border-radius:8px;white-space:pre-wrap;font:13px ui-monospace,monospace}.muted{opacity:.75}</style>
-<h2>Engram</h2><p id="status">正在连接本机记忆服务…</p><button id="retry">重新连接</button>
-<section id="diag" class="diag" hidden></section>
-<section id="proxy" class="diag" hidden><b>初始化代理</b><br><select id="proxyMode"><option value="inherit">继承 Magpie 代理</option><option value="manual">手动代理</option><option value="off">不使用代理</option></select><input id="proxyUrl" placeholder="http://172.17.0.1:7890" style="margin:8px;width:220px" hidden><button id="saveProxy">保存代理设置</button><p class="muted">保存后重新连接。代理地址不会显示在日志中。</p></section>
-<script src="_magpie/bridge.js"></script><script src="start.js"></script></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram · 启动诊断</title>
+<style>
+* { box-sizing: border-box }
+body { color-scheme: dark light; font: 14px/1.6 system-ui, sans-serif; margin: 0 }
+main { max-width: 980px; margin: 0 auto; padding: clamp(14px, 4vw, 40px) }
+header, .row, .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+.row { justify-content: space-between }
+h1, h2, p { margin: 0 }
+h1 { font: 650 22px system-ui }
+h2 { font-size: 15px }
+small, .muted, details { opacity: .78; font-size: 13px }
+section { border: 1px solid #8884; border-radius: 12px; background: var(--magpie-pane, #8881); margin-top: 16px; padding: 16px }
+#stage { font-size: 17px; display: flex; gap: 10px; align-items: center }
+#stage::before { content: ''; background: #de9838; width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0 }
+#stage[data-kind=error]::before { background: #e26859 }
+#stage[data-kind=ready]::before { background: #3eb786 }
+#status { margin-top: 6px; overflow-wrap: anywhere }
+button, input, select { color: inherit; font: inherit; padding: 6px 12px; border-radius: 7px; border: 1px solid #8884; background: var(--magpie-pane, #8882) }
+button { cursor: pointer }
+button:hover { background: #8883 }
+button:disabled { opacity: .5; cursor: wait }
+#retry { margin-left: auto }
+.controls { margin: 10px 0 }
+input { min-width: 150px; flex: 1 }
+pre { margin: 12px 0 6px; background: #14171c; color: #d7dfeb; font: 13px/1.7 ui-monospace, Consolas, monospace; border-radius: 8px; padding: 14px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 42vh; min-height: 125px; overflow: auto }
+summary { cursor: pointer }
+code { user-select: all; overflow-wrap: anywhere }
+#notice { margin-top: 8px }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Engram</h1><small>0.9.6</small><button id="retry">重试启动</button></header>
+  <section aria-live="polite">
+    <div class="row"><h2 id="stage">正在连接 Magpie</h2><small id="updated">尚未收到后台日志</small></div>
+    <p id="status">如果页面长时间没有变化，请检查插件是否启用，或查看下方的服务器日志。</p>
+  </section>
+  <section>
+    <div class="row"><h2>启动日志</h2><button id="copy">复制诊断信息</button></div>
+    <pre id="log" tabindex="0" role="log">[页面] 正在加载诊断脚本…</pre>
+    <details><summary>在 Linux 服务器查看完整启动日志</summary>
+      在运行 Magpie 的容器或主机中，使用同一用户执行<br>
+      <code>tail -n 60 -f ~/.config/engram/bootstrap.log</code>
+    </details>
+  </section>
+  <section>
+    <div class="row"><h2>初始化代理</h2><small id="network">后台尚未报告代理环境</small></div>
+    <div class="controls">
+      <select id="proxyMode" aria-label="初始化代理" disabled><option value="inherit">继承 Magpie 代理</option><option value="manual">手动代理</option><option value="off">不使用代理</option></select>
+      <input id="proxyUrl" aria-label="代理地址" placeholder="http://host:port" autocomplete="off" hidden>
+      <button id="saveProxy" disabled>保存并重试</button>
+    </div>
+    <p class="muted">仅用于准备 Python 环境和下载依赖。手动地址不支持用户名和密码。</p>
+  </section>
+  <p role="status" id="notice"></p>
+</main>
+<script src="_magpie/bridge.js"></script>
+<script src="start.js"></script>
+</body>
+</html>

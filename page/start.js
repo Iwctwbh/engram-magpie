@@ -1,70 +1,297 @@
-const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
-async function openPanel() {
-  const info = document.querySelector("#status");
-  const diag = document.querySelector("#diag");
-  const proxy = document.querySelector("#proxy");
-  const proxyMode = document.querySelector("#proxyMode");
-  const proxyUrl = document.querySelector("#proxyUrl");
-  const saveProxy = document.querySelector("#saveProxy");
-  const showStatus = (value) => {
-    if (!value || !diag) return;
-    const labels = {"waiting-for-bootstrap":"等待后台初始化","hook-loaded":"插件已加载，准备初始化","hook-not-packaged":"插件包不完整","starting-bootstrap":"正在启动初始化程序","bootstrap-spawn-failed":"初始化程序启动失败","bootstrap-timeout":"初始化程序无响应","bootstrap-launch-failed":"初始化程序无法启动","creating-venv":"创建 Python 环境","downloading-uv":"下载 Python 运行工具","preparing-python":"准备 Python","installing-dependencies":"安装 Python 依赖","starting":"启动记忆服务","paired":"已完成配对","pairing-failed":"配对失败","uv-download-failed":"下载运行工具失败","dependency-install-failed":"安装依赖失败","bootstrap-failed":"初始化失败"};
-    const stage = labels[value.stage] || value.stage || "未知";
-    diag.hidden = false;
-    const proxyState = value.proxyConfigured === true ? "已传入" : value.proxyConfigured === false ? "未检测到" : "等待检测";
-    diag.textContent = `初始化阶段  ${stage}\n代理环境    ${proxyState}\n代理来源    ${value.proxyMode || "继承 Magpie"}` +
-      (value.error ? `\n错误        ${value.error}` : "") +
-      (value.log?.length ? `\n\n最近状态\n${value.log.slice(-5).join("\n")}` : "");
+(() => {
+  const $ = id => document.getElementById(id);
+  const bridge = window.magpie;
+  const modes = {inherit:"继承 Magpie", manual:"手动代理", off:"不使用代理"};
+  const labels = {
+    "hook-loaded":"网关插件已加载", "hook-not-packaged":"插件包不完整", "waiting-for-service":"正在准备记忆服务",
+    "starting-bootstrap":"正在启动初始化程序", "bootstrap-spawn-failed":"无法创建初始化进程",
+    "bootstrap-timeout":"初始化程序无响应", "bootstrap-launch-failed":"初始化程序无法启动",
+    "creating-venv":"创建 Python 环境", "downloading-uv":"下载 uv", "preparing-python":"准备 Python",
+    "installing-dependencies":"安装 Python 依赖", starting:"启动记忆服务",
+    pairing:"正在与 Magpie 配对", paired:"配对完成，正在检查服务", ready:"记忆服务已就绪",
+    "pairing-failed":"Magpie 配对失败", "service-failed":"记忆服务启动失败",
+    "proxy-invalid":"代理地址无效", "uv-download-failed":"下载 uv 失败",
+    "uv-hash-mismatch":"uv 文件校验失败", "uv-entry-missing":"uv 文件不完整",
+    "unsupported-platform":"不支持当前平台", "launch-failed":"Python 进程启动失败",
+    "python-install-failed":"安装 Python 失败", "dependency-install-failed":"安装依赖失败",
+    "bootstrap-failed":"初始化失败", failed:"启动失败"
   };
-  try {
-    await window.magpie.ready;
-    let options = await window.magpie.options.get();
-    let {panelKey, managerKey, port} = options;
-    if (proxy) proxy.hidden = false;
-    if (proxyMode) proxyMode.value = options.proxyMode || "inherit";
-    if (proxyUrl) { proxyUrl.value = options.proxyUrl || ""; proxyUrl.hidden = proxyMode?.value !== "manual"; }
-    showStatus(options.engramStatus || {stage:"waiting-for-bootstrap", proxyMode:options.proxyMode || "inherit"});
-    proxyMode?.addEventListener("change", () => { proxyUrl.hidden = proxyMode.value !== "manual"; });
-    saveProxy?.addEventListener("click", async () => {
-      const next = {...options, proxyMode: proxyMode.value, proxyUrl: proxyUrl.value.trim()};
-      if (next.proxyMode === "manual" && !/^https?:\/\/[^\s/?#]+(?::\d+)?$/.test(next.proxyUrl)) {
-        info.textContent = "代理地址格式不正确，请填写 http(s)://主机:端口"; return;
-      }
-      options = await window.magpie.options.set(next);
-      info.textContent = "代理设置已保存，后台会自动重试初始化。请稍候再点重新连接。";
-    });
-    for(let i=0;i<300&&!managerKey&&!panelKey;i++){
-      info.textContent="正在初始化 Python 记忆服务，首次使用需联网下载依赖…";
-      await new Promise(resolve=>setTimeout(resolve,1000));
-      options = await window.magpie.options.get();
-      ({panelKey,managerKey,port}=options);
-      showStatus(options.engramStatus || {stage:"waiting-for-bootstrap", proxyMode:options.proxyMode || "inherit"});
-    }
-    // Keep desktop navigation on localhost like the Magpie WebView host.
-    // The Python service still binds exclusively to IPv4 loopback.
-    const root = "http://localhost:" + (Number(port) || 8321);
-    if (window.magpie.service) {
-      info.textContent = "请在网关本机打开 " + root + "，远程管理请通过 SSH 转发该端口。";
-      return;
-    }
-    if (!managerKey && panelKey) {
-      location.replace(root + "/magpie/#" + encodeURIComponent(panelKey));
-      return;
-    }
-    if (!managerKey) {
-      info.textContent = "尚未配对，请检查 Magpie CLI 及插件是否启用，然后重新进入。";
-      return;
-    }
-    const encoder = new TextEncoder();
-    const key = await crypto.subtle.importKey("raw", encoder.encode(managerKey),
-      {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
-    const challenge = Math.floor(Date.now()/1000) + "." + hex(crypto.getRandomValues(new Uint8Array(16)));
-    const signature = hex(await crypto.subtle.sign("HMAC", key, encoder.encode(challenge)));
-    location.replace(root + "/magpie/app/#" + challenge + "." + signature);
-  } catch {
-    showStatus({stage:"waiting-for-bootstrap", proxyMode:proxyMode?.value || "inherit"});
-    info.textContent = "无法打开记忆中心，后台仍在等待或重试初始化。请稍后点击重新连接。";
+  const history = [], seen = new Set();
+  let started = Date.now(), snapshot, connected = false, configured = false, pending = false;
+  let reconnectAt = 0;
+  let blocked = "", opening = false, remoteShown = false, lastRead = 0, readError = "", issue = "";
+  const clock = time => new Date(time).toLocaleTimeString("zh-CN", {hour12:false});
+  function append(lines) {
+    const log = $("log");
+    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 35;
+    history.push(...lines);
+    if (history.length > 250) history.splice(0, history.length - 250);
+    log.textContent = history.join("\n");
+    if (follow) log.scrollTop = log.scrollHeight;
   }
-}
-document.querySelector("#retry").onclick = openPanel;
-void openPanel();
+  const note = message => append(["[" + clock(Date.now()) + "] [页面] " + message]);
+  function display(stage, detail, kind = "") {
+    $("stage").textContent = stage;
+    $("stage").dataset.kind = kind;
+    $("status").textContent = detail;
+    const next = kind === "error" ? detail : "";
+    if (next && issue !== next) note(next);
+    issue = next;
+  }
+  function render() {
+    const elapsed = Math.floor((Date.now() - started) / 1000);
+    if (!snapshot) {
+      if (elapsed >= 20) {
+        display("未收到后台日志", "20 秒内未收到启动记录。请确认网关已启用 Engram，并检查服务器上的 bootstrap.log 是否存在。", "error");
+      } else {
+        display("等待后台首次上报", "启动日志每 2 秒刷新 · 已等待 " + elapsed + " 秒");
+      }
+      return;
+    }
+    if (snapshot.source === "placeholder" && elapsed >= 20) {
+      display("未收到后台日志", "20 秒内没有收到后台启动记录。当前页面已加载，但 Magpie 没有启动 Engram 宿主。请确认插件已启用，或点击“重试启动”。", "error");
+      return;
+    }
+    const {stage, time, heartbeat, proxyMode, proxyConfigured} = snapshot;
+    if (stage !== "ready") remoteShown = false;
+    const stamp = Date.parse(heartbeat || time);
+    const age = Math.floor((Date.now() - stamp) / 1000);
+    $("updated").textContent = Number.isFinite(stamp) ? "后台更新于 " + clock(stamp) : "缺少上报时间";
+    $("network").textContent = (modes[proxyMode] || "未知模式") + " · " +
+      (proxyConfigured === true ? "已检测到代理变量" : proxyConfigured === false ? "未检测到代理变量" : "尚未检测");
+    const label = labels[stage] || stage;
+    const failed = /failed|invalid|timeout|unsupported|missing|mismatch|not-packaged/.test(stage);
+    if (failed) {
+      display(label, "错误代码 " + stage + "。请查看下方日志，处理后重试。", "error");
+    } else if (!Number.isFinite(age) || age > 40 || Date.now() - lastRead > 15000) {
+      display("后台状态已过期", "最后记录为“" + label + "”。未收到新的心跳，请检查服务器日志及两端时钟。", "error");
+    } else if (stage === "ready") {
+      if (blocked && blocked.startsWith("缺少配对信息")) blocked = "";
+      if (blocked) display(label, blocked, "error");
+      else if (remoteShown) return;
+      else if (connected) void openPanel();
+      else {
+        display(label, "Magpie 桥接尚未连接，正在自动重连。", "error");
+        if (Date.now() >= reconnectAt) {
+          reconnectAt = Date.now() + 5000;
+          void connect();
+        }
+      }
+    } else if (Date.now() - Date.parse(time) > 300000) {
+      display(label, "此阶段已持续超过 5 分钟，请检查下方日志及网络连接。", "error");
+    } else {
+      display(label, "正在自动刷新启动日志 · " + stage);
+    }
+  }
+
+  // Magpie prohibits fetch in plugin frames. Its web bridge loads relative
+  // script assets through the authenticated parent window on appendChild.
+  window.engramProgress = value => {
+    if (!value || typeof value.stage !== "string") return;
+    const changed = snapshot?.stage !== value.stage;
+    lastRead = Date.now();
+    snapshot = value;
+    readError = "";
+    const lines = [];
+    for (const line of (Array.isArray(value.log) ? value.log.slice(-150) : [])) {
+      if (typeof line !== "string" || seen.has(line)) continue;
+      seen.add(line);
+      if (seen.size > 500) seen.delete(seen.values().next().value);
+      lines.push(line);
+    }
+    if (lines.length) append(lines);
+    else if (changed) note("收到后台状态 · " + (labels[value.stage] || value.stage));
+    render();
+  };
+  function poll() {
+    render();
+    if (pending || bridge?.visible === false) return;
+    pending = true;
+    const script = document.createElement("script");
+    const timer = setTimeout(() => end("读取启动日志超时"), 8000);
+    function end(error = "") {
+      clearTimeout(timer);
+      script.onload = script.onerror = null;
+      script.remove();
+      pending = false;
+      if (error && readError !== error) note(error);
+      readError = error;
+    }
+    script.onload = () => end();
+    script.onerror = event => { event.stopPropagation(); end("无法读取 progress.js，请核对插件目录和写入权限。"); };
+    script.src = "progress.js?t=" + Date.now();
+    document.head.appendChild(script);
+  }
+  async function timed(promise) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(reject, 8000); })]);
+    } finally { clearTimeout(timer); }
+  }
+  function setBusy(busy) {
+    $("saveProxy").disabled = busy || !configured;
+    $("retry").disabled = busy;
+  }
+  async function connect() {
+    try {
+      if (!bridge) throw Error();
+      await timed(bridge.ready);
+      connected = true;
+      note("Magpie 桥接已连接");
+      const current = await timed(bridge.options.get()) || {};
+      $("proxyMode").value = Object.hasOwn(modes, current.proxyMode) ? current.proxyMode : "inherit";
+      $("proxyMode").disabled = false;
+      $("proxyUrl").value = current.proxyUrl || "";
+      $("proxyMode").onchange();
+      configured = true;
+      note("已读取插件设置");
+    } catch {
+      note(connected ? "插件设置读取失败或超时，请检查插件是否启用。" : "Magpie 桥接不可用或超时，请重新打开插件页。");
+    } finally {
+      setBusy(false);
+      render();
+    }
+  }
+  const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+  async function openPanel() {
+    if (opening) return;
+    opening = true;
+    // The bootstrap snapshot may not know the configured port yet. Read the
+    // current bridge options once so custom ports do not redirect to 8321.
+    let current = {};
+    try { current = await timed(bridge.options.get()) || {}; } catch {}
+    const reportedPort = Number(snapshot.port);
+    const configuredPort = Number(current.port);
+    const validPort = value => Number.isInteger(value) && value > 0 && value < 65536 ? value : 0;
+    const port = validPort(configuredPort) || validPort(reportedPort) || 8321;
+    const localRoot = "http://localhost:" + port;
+    let serviceRoot = "";
+    try {
+      const service = typeof bridge.service === "string" ? bridge.service.trim() : "";
+      if (service) {
+        const url = new URL(service.endsWith("/") ? service : service + "/");
+        if (["http:", "https:"].includes(url.protocol)) serviceRoot = url.href.replace(/\/+$/, "");
+      }
+    } catch {}
+    const root = serviceRoot || localRoot;
+    const remote = !serviceRoot && (window.__magpieInlined ||
+      (/^https?:$/.test(location.protocol) && !/^(localhost|127\.0\.0\.1|\[::1\]|wails\.localhost)$/.test(location.hostname)));
+    if (remote) {
+      display("网关记忆服务已就绪", "当前 Magpie 没有提供服务桥接。请在网关本机打开 " + localRoot + "，或通过 SSH 转发访问。服务仍只监听本机 · ssh -N -L 8321:127.0.0.1:" + port + " user@server，然后访问 http://localhost:8321", "ready");
+      remoteShown = true;
+      opening = false;
+      return;
+    }
+    try {
+      display("记忆服务已就绪", "正在检查 Magpie 配对信息…", "ready");
+      const {managerKey, panelKey, port: pairedPort} = current;
+      if ((pairedPort != null && Number(pairedPort) !== port) || (!managerKey && !panelKey)) {
+        blocked = "缺少配对信息或服务端口不匹配，请检查服务器上的 Magpie CLI。";
+      } else if (!managerKey) {
+        location.replace(root + "/magpie/#" + encodeURIComponent(panelKey));
+      } else if (!window.crypto?.subtle) {
+        // Magpie Web may serve an internal HTTP page, where Web Crypto is
+        // intentionally unavailable. The panel key is the existing local
+        // pairing fallback and lets the private service open without exposing
+        // the service or downgrading the HTTPS/HMAC path.
+        if (panelKey) location.replace(root + "/magpie/#" + encodeURIComponent(panelKey));
+        else blocked = "当前页面无法使用 Web Crypto 生成登录签名。请通过 HTTPS 或在网关本机打开 " + root;
+      } else {
+        const encoder = new TextEncoder();
+        const key = await crypto.subtle.importKey("raw", encoder.encode(managerKey), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
+        const challenge = Math.floor(Date.now()/1000) + "." + hex(crypto.getRandomValues(new Uint8Array(16)));
+        const signature = hex(await crypto.subtle.sign("HMAC", key, encoder.encode(challenge)));
+        location.replace(root + "/magpie/app/#" + challenge + "." + signature);
+      }
+    } catch {
+      blocked = "读取配对信息、生成签名或打开页面失败，请在网关本机访问 " + root;
+    }
+    if (blocked) { opening = false; render(); }
+  }
+
+  async function retry(saveProxy) {
+    setBusy(true);
+    $("notice").textContent = "";
+    try {
+      if (!configured) {
+        await connect();
+        if (!configured) return;
+        setBusy(true);
+      }
+      const changes = {};
+      if (saveProxy) {
+        changes.proxyMode = $("proxyMode").value;
+        changes.proxyUrl = "";
+        if (changes.proxyMode === "manual") {
+          const text = $("proxyUrl").value.trim();
+          try {
+            const url = new URL(text);
+            if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(text) || url.username || url.password || !url.hostname || url.port === "0") throw Error();
+            changes.proxyUrl = url.origin;
+          } catch {
+            $("notice").textContent = "请输入 HTTP 或 HTTPS 代理地址，不含账号、密码、路径或查询参数。";
+            return;
+          }
+        }
+      }
+      if (saveProxy) {
+        const latest = await timed(bridge.options.get()) || {};
+        await timed(bridge.options.set({...latest, ...changes}));
+        // Saving plugin options may restart Magpie's host. Reconnect the
+        // bridge instead of leaving the page with a stale connection.
+        connected = false;
+        await new Promise(resolve => setTimeout(resolve, 700));
+        await connect();
+      }
+      blocked = "";
+      remoteShown = false;
+      started = Date.now();
+      $("notice").textContent = saveProxy
+        ? "已保存代理设置，后台会自动重试初始化。"
+        : "已清除页面错误状态，后台会自动重试初始化。";
+      note($("notice").textContent);
+      poll();
+    } catch {
+      $("notice").textContent = "Magpie 未确认保存，请检查插件状态，稍后重试。";
+      note($("notice").textContent);
+    } finally { setBusy(false); }
+  }
+  async function copyText(text) {
+    // Magpie versions before the clipboard bridge did not expose copy().
+    // Prefer the bridge, then the secure browser clipboard, then a local
+    // selection fallback. None of these paths sends diagnostics over HTTP.
+    if (typeof bridge?.copy === "function") {
+      try { return await timed(Promise.resolve().then(() => bridge.copy(text))); }
+      catch { /* Fall through to the browser clipboard when the bridge declines. */ }
+    }
+    const clipboard = globalThis.navigator?.clipboard;
+    if (globalThis.isSecureContext && typeof clipboard?.writeText === "function") {
+      return timed(clipboard.writeText(text));
+    }
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      if (typeof document.execCommand !== "function" || !document.execCommand("copy")) throw Error("clipboard-unavailable");
+    } finally { area.remove(); }
+  }
+  $("copy").onclick = async () => {
+    const text = ["Engram 0.9.6", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
+    try {
+      await copyText(text);
+      $("notice").textContent = "已复制诊断信息。";
+    } catch {
+      $("notice").textContent = "无法访问剪贴板，请选中日志手动复制。";
+    }
+  };
+  $("retry").onclick = () => retry(false);
+  $("saveProxy").onclick = () => retry(true);
+  $("proxyMode").onchange = () => { $("proxyUrl").hidden = $("proxyMode").value !== "manual"; };
+  note("诊断页已加载 · 正在连接 Magpie");
+  void connect();
+  poll();
+  setInterval(poll, 2000);
+})();

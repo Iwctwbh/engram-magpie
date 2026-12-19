@@ -20,7 +20,7 @@ from engram_web.api.storage import default_ledger
 from engram_web.local_magpie import main, publish
 
 
-def pair(root, data, status=None):
+def pair(root, data):
     cli = (
         (shutil.which("magpie.com") if os.name == "nt" else None)
         or shutil.which("magpie")
@@ -68,10 +68,9 @@ def pair(root, data, status=None):
             **options,
             "gatewayTimeoutMs": 8000,
             "managerKey": data["managerKey"],
+            "panelKey": data["panelKey"],
             "port": data["port"],
         }
-        if status is not None:
-            wanted["engramStatus"] = status
         if wanted != options:
             run("options", spec, json.dumps(wanted))
         return True
@@ -123,20 +122,39 @@ def bootstrap():
                     pass
                 time.sleep(1)
             final_status = {"stage": "paired" if paired else "pairing-failed", "port": data["port"]}
-            publish(base / "bootstrap-status.json", final_status)
-            # The setup page cannot read local files from its sandbox. Mirror
-            # the final Python pairing result into the Magpie page options.
+            # Keep the installer diagnostics and its log history. The page
+            # reads the progress asset, while this file remains useful to
+            # service/API clients after Python takes over.
+            status_path = base / "bootstrap-status.json"
             try:
-                pair(ROOT, data, status=final_status)
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
+                previous = json.loads(status_path.read_text("utf8"))
+            except (OSError, ValueError):
+                previous = {"schema": 1, "log": []}
+            if not isinstance(previous, dict):
+                previous = {"schema": 1, "log": []}
+            previous.update(final_status)
+            previous["schema"] = 1
+            previous.setdefault("log", [])
+            publish(status_path, previous)
     except TimeoutError:
         return
     sys.argv[1:] = ["--auto"]
     main()
 
 
+def repair_pair():
+    base = Path.home() / ".config" / "engram"
+    path = base / "magpie-auto.json"
+    try:
+        data = json.loads(path.read_text("utf8"))
+        return 0 if pair(ROOT, data) else 1
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--repair-pair":
+        raise SystemExit(repair_pair())
     if len(sys.argv) > 1:
         main()
     else:
