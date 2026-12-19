@@ -153,6 +153,68 @@
     }
   }
   const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+  // Magpie may render this page over its internal HTTP bridge. In that
+  // context Web Crypto is unavailable even though the authenticated service
+  // bridge is present. Keep the same full memory-center route by signing the
+  // challenge locally instead of falling back to the small panel page.
+  function sha256Bytes(input) {
+    const constants = [
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ];
+    const state = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    const bytes = Array.from(input, value => value & 255);
+    const bitLength = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) & 255);
+    const rotate = (value, count) => ((value >>> count) | (value << (32 - count))) >>> 0;
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+      const words = new Uint32Array(64);
+      for (let index = 0; index < 16; index++) {
+        const at = offset + index * 4;
+        words[index] = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0;
+      }
+      for (let index = 16; index < 64; index++) {
+        const lower = rotate(words[index - 15], 7) ^ rotate(words[index - 15], 18) ^ (words[index - 15] >>> 3);
+        const upper = rotate(words[index - 2], 17) ^ rotate(words[index - 2], 19) ^ (words[index - 2] >>> 10);
+        words[index] = (words[index - 16] + lower + words[index - 7] + upper) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = state;
+      for (let index = 0; index < 64; index++) {
+        const upper = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+        const choice = (e & f) ^ (~e & g);
+        const first = (h + upper + choice + constants[index] + words[index]) >>> 0;
+        const lower = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+        const majority = (a & b) ^ (a & c) ^ (b & c);
+        const second = (lower + majority) >>> 0;
+        h = g; g = f; f = e; e = (d + first) >>> 0;
+        d = c; c = b; b = a; a = (first + second) >>> 0;
+      }
+      state[0] = (state[0] + a) >>> 0; state[1] = (state[1] + b) >>> 0;
+      state[2] = (state[2] + c) >>> 0; state[3] = (state[3] + d) >>> 0;
+      state[4] = (state[4] + e) >>> 0; state[5] = (state[5] + f) >>> 0;
+      state[6] = (state[6] + g) >>> 0; state[7] = (state[7] + h) >>> 0;
+    }
+    const output = [];
+    for (const value of state) for (let shift = 24; shift >= 0; shift -= 8) output.push((value >>> shift) & 255);
+    return output;
+  }
+  function hmacSha256(key, message) {
+    const encode = value => Array.from(new TextEncoder().encode(value));
+    let keyBytes = encode(key);
+    if (keyBytes.length > 64) keyBytes = sha256Bytes(keyBytes);
+    keyBytes = keyBytes.concat(Array(64 - keyBytes.length).fill(0));
+    const inner = sha256Bytes(keyBytes.map(value => value ^ 0x36).concat(encode(message)));
+    const outer = sha256Bytes(keyBytes.map(value => value ^ 0x5c).concat(inner));
+    return outer.map(value => value.toString(16).padStart(2, "0")).join("");
+  }
   async function openPanel() {
     if (opening) return;
     opening = true;
@@ -190,12 +252,14 @@
       } else if (!managerKey) {
         location.replace(root + "/magpie/#" + encodeURIComponent(panelKey));
       } else if (!window.crypto?.subtle) {
-        // Magpie Web may serve an internal HTTP page, where Web Crypto is
-        // intentionally unavailable. The panel key is the existing local
-        // pairing fallback and lets the private service open without exposing
-        // the service or downgrading the HTTPS/HMAC path.
-        if (panelKey) location.replace(root + "/magpie/#" + encodeURIComponent(panelKey));
-        else blocked = "当前页面无法使用 Web Crypto 生成登录签名。请通过 HTTPS 或在网关本机打开 " + root;
+        // The Magpie web bridge may use HTTP, which disables Web Crypto. The
+        // manager key still authorizes the full app, so use the local HMAC
+        // implementation instead of opening the legacy simplified panel.
+        const challenge = Math.floor(Date.now()/1000) + "." +
+          Array.from(globalThis.crypto?.getRandomValues?.(new Uint8Array(16)) ||
+            Array.from({length:16}, () => Math.floor(Math.random() * 256)),
+          value => value.toString(16).padStart(2, "0")).join("");
+        location.replace(root + "/magpie/app/#" + challenge + "." + hmacSha256(managerKey, challenge));
       } else {
         const encoder = new TextEncoder();
         const key = await crypto.subtle.importKey("raw", encoder.encode(managerKey), {name:"HMAC",hash:"SHA-256"}, false, ["sign"]);
@@ -279,7 +343,7 @@
     } finally { area.remove(); }
   }
   $("copy").onclick = async () => {
-    const text = ["Engram 0.9.6", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
+    const text = ["Engram 0.9.7", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
     try {
       await copyText(text);
       $("notice").textContent = "已复制诊断信息。";
