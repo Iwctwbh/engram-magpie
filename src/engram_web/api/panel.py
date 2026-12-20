@@ -90,6 +90,17 @@ def switch_space(request: Request, space: str):
     return {"proof": challenge + "." + sign(state.manager_key, challenge)}
 
 
+@admin_router.post("/api/spaces/open")
+def open_space(request: Request, name: str):
+    if not getattr(request.state, "panel_authenticated", False):
+        return denied()
+    try:
+        uid = request.app.state.spaces.open_name(name.strip())
+    except (OSError, ValueError):
+        return denied()
+    return {"id": uid, "label": name.strip()}
+
+
 async def dispatch(request, call_next):
     path = request.url.path
     if path.startswith("/assets/"):

@@ -133,6 +133,18 @@ class Spaces:
                 self.apps[uid] = app
             return self.apps[uid]
 
+    def open_name(self, name):
+        """Open an administrator-selected gateway identity on demand.
+
+        This creates only the local runtime directory. The identity and its
+        sync branch already belong to Magpie and are never registered here.
+        """
+        identity(name)
+        if name == self.owner:
+            return identity(name)
+        self._open(name)
+        return identity(name)
+
     def choices(self):
         with self.lock:
             return [{"id": uid, "label": app.state.user_name} for uid, app in self.apps.items()]
