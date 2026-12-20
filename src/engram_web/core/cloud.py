@@ -275,7 +275,10 @@ def remote_events(root, branch, *, required):
     if tree.get("truncated"):
         raise ls.SyncError("远端文件列表不完整，已停止")
     files = [f for f in tree["tree"] if f["type"] != "tree"]
-    if branch == sync_branch() and [f["path"] for f in files] != [ls.FILE]:
+    if branch == sync_branch() and any(
+        not re.fullmatch(r"ledger/(?:events|\d{4}-\d{2})\.jsonl", f["path"])
+        for f in files
+    ):
         raise ls.SyncError("专用分支内容不符合预期")
     files = [f for f in files if re.fullmatch(r"ledger/[^/]+\.jsonl", f["path"])]
     if not files or sum(f["size"] for f in files) > LIMIT:
@@ -293,15 +296,28 @@ def remote_events(root, branch, *, required):
 
 
 def write_branch(root, head, raw):
-    blob = api(
-        root + "/blobs",
-        method="POST",
-        body={"content": base64.b64encode(raw).decode(), "encoding": "base64"},
-    )
+    chunks = {}
+    for line in raw.splitlines(keepends=True):
+        try:
+            stamp = json.loads(line).get("ts", "")
+            month = stamp[:7]
+            if not re.fullmatch(r"\d{4}-\d{2}", month):
+                raise ValueError
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raise ls.SyncError("事件时间无效，无法按月分片") from None
+        chunks.setdefault(month, bytearray()).extend(line)
+    entries = []
+    for month in sorted(chunks):
+        blob = api(
+            root + "/blobs",
+            method="POST",
+            body={"content": base64.b64encode(bytes(chunks[month])).decode(), "encoding": "base64"},
+        )
+        entries.append({"path": f"ledger/{month}.jsonl", "mode": "100644", "type": "blob", "sha": blob["sha"]})
     tree = api(
         root + "/trees",
         method="POST",
-        body={"tree": [{"path": ls.FILE, "mode": "100644", "type": "blob", "sha": blob["sha"]}]},
+        body={"tree": entries},
     )
     commit = api(
         root + "/commits",
