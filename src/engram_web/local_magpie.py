@@ -158,6 +158,7 @@ def serve(args, path, profile, config):
             "pid": os.getpid(),
             "probe": args.probe,
             "profile": profile,
+            "version": os.environ.get("ENGRAM_PLUGIN_VERSION", ""),
         }
 
         class Server(uvicorn.Server):

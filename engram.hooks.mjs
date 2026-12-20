@@ -9,6 +9,9 @@ import {report} from "./diagnostics.mjs";
 const dir = join(homedir(), ".config", "engram");
 const setup=fileURLToPath(new URL("./bootstrap.mjs",import.meta.url));
 const entry=fileURLToPath(new URL("./bootstrap.py",import.meta.url));
+const manifestPath=fileURLToPath(new URL("./package.json",import.meta.url));
+let pluginVersion="";
+try { pluginVersion=JSON.parse(readFileSync(manifestPath,"utf8")).version || ""; } catch {}
 const bundled = existsSync(fileURLToPath(new URL("./src/engram_web/app.py",import.meta.url)));
 const repository = existsSync(fileURLToPath(new URL("../../src/engram_web/app.py",import.meta.url)));
 const packaged = existsSync(setup) && (bundled || (repository && !!process.versions.bun &&
@@ -50,6 +53,16 @@ async function running() {
   const local = await read("magpie-local.json");
   if (!Number.isInteger(local?.pid) || local.pid < 1 ||
       typeof local.token !== "string" || local.token.length < 24) return;
+  // A plugin update must not keep talking to an older Python service. Older
+  // services have no version marker, so they are intentionally restarted too.
+  if (pluginVersion && local.version !== pluginVersion) {
+    try { process.kill(local.pid, "SIGTERM"); } catch {}
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(local.pid, 0); } catch { break; }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return;
+  }
   try {
     process.kill(local.pid, 0);
     return local;
@@ -86,9 +99,10 @@ async function start(auto) {
     const setupOptions=pluginOptions();
     const child = packaged ? spawn(process.execPath,[setup],{
       cwd:dir,windowsHide:true,detached:true,stdio:"ignore",
-      env:{...process.env,ENGRAM_SETUP_OPTIONS:JSON.stringify({
-        proxyMode:setupOptions.proxyMode || "inherit", proxyUrl:setupOptions.proxyUrl || ""
-      })}
+      env:{...process.env, ENGRAM_PLUGIN_VERSION: pluginVersion,
+        ENGRAM_SETUP_OPTIONS:JSON.stringify({
+          proxyMode:setupOptions.proxyMode || "inherit", proxyUrl:setupOptions.proxyUrl || ""
+        })}
     }) : launch(auto, ["--auto"], {
       cwd: dir, windowsHide: true, detached: true, stdio: "ignore",
     });
