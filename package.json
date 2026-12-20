@@ -1,6 +1,6 @@
 {
   "name": "engram-lattice-magpie",
-  "version": "0.9.17",
+  "version": "0.9.18",
   "private": true,
   "main": "./host.mjs",
   "magpie": {

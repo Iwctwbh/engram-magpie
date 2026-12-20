@@ -180,25 +180,29 @@ def configure(request: Request, options: Options):
     return options
 
 @router.get("/global-options")
+@router.get("/global-options/")
 def global_options(request: Request):
     path = request.app.state.global_options_path
     if not path.exists():
         return Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
     return Options.model_validate_json(path.read_text("utf8"))
 
-@router.post("/global-options")
+@router.api_route("/global-options", methods=["POST", "PUT"])
+@router.api_route("/global-options/", methods=["POST", "PUT"])
 def save_global_options(request: Request, options: Options):
     path = request.app.state.global_options_path
     path.write_text(options.model_copy(update={"inherit_global": False}).model_dump_json(), "utf8")
     return options
 
-@router.post("/global-options/reset")
+@router.api_route("/global-options/reset", methods=["POST", "PUT"])
+@router.api_route("/global-options/reset/", methods=["POST", "PUT"])
 def reset_global_options(request: Request):
     options = Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
     request.app.state.global_options_path.write_text(options.model_dump_json(), "utf8")
     return options
 
-@router.post("/global-options/follow")
+@router.api_route("/global-options/follow", methods=["POST", "PUT"])
+@router.api_route("/global-options/follow/", methods=["POST", "PUT"])
 def follow_global_options(request: Request):
     current = request.app.state.center.options().model_copy(update={"inherit_global": True})
     request.app.state.center.put("options", current.model_dump_json())
