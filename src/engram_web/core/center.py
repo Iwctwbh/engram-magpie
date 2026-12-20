@@ -800,7 +800,8 @@ class Center:
                 try:
                     self.tick()
                 except Exception as exc:  # noqa: BLE001 - isolate scheduled work
-                    self.error = type(exc).__name__
+                    detail = " ".join(str(exc).split())[:240]
+                    self.error = type(exc).__name__ + (": " + detail if detail else "")
 
     def provider(self):
         from engram.embed.backends import ApiBackend, Qwen3Backend
