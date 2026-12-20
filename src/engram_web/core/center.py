@@ -56,6 +56,7 @@ class Options(BaseModel):
     budget: int = Field(default=600, ge=100, le=2000)
     magpie_model: str = Field(default="", max_length=240)
     model: str = Field(default="", max_length=120)
+    inherit_global: bool = False
 
 
 def digest(*parts):
@@ -149,9 +150,16 @@ class Center:
 
     def options(self):
         saved = self.get("options")
-        if saved is None:
-            return Options(dream=True, audit=True, dream_hours=24, audit_hours=24)
-        return Options.model_validate_json(saved)
+        local = Options(dream=True, audit=True, dream_hours=24, audit_hours=24) if saved is None else Options.model_validate_json(saved)
+        if not local.inherit_global:
+            return local
+        path = getattr(self.state, "global_options_path", None)
+        try:
+            if path and path.exists():
+                return Options.model_validate_json(path.read_text("utf8")).model_copy(update={"inherit_global": True})
+        except (OSError, ValueError):
+            pass
+        return local
 
     def config(self):
         from ..api.settings import read_config

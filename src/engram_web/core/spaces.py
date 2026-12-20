@@ -128,6 +128,7 @@ class Spaces:
                 app = self.factory(
                     folder / "ledger", config_path=space_config(folder), space_id=uid
                 )
+                app.state.global_options_path = self.ledger.resolve().parent / ".engram-global-options.json"
                 app.state.user_name = name
                 self.start(app)
                 self.apps[uid] = app

@@ -62,11 +62,26 @@ def overview(
     q: str = Query("", max_length=300),
     status: str = "active",
     scope: str = "",
+    sort: Literal["recent", "importance", "confidence", "recall", "alphabetical"] = "recent",
     offset: int = Query(0, ge=0),
 ):
     state = request.app.state
     c = state.center
     since = int(time.time()) - int(days) * 86400
+    inbox_order = {
+        "recent": "created DESC,id",
+        "importance": "coalesce(json_extract((SELECT body FROM attributes WHERE attributes.id=inbox.id),'$.importance'),0) DESC,created DESC,id",
+        "confidence": "coalesce(json_extract((SELECT body FROM attributes WHERE attributes.id=inbox.id),'$.confidence'),0) DESC,created DESC,id",
+        "alphabetical": "lower(text),id",
+        "recall": "created DESC,id",
+    }[sort]
+    memory_order = {
+        "recent": "sequence DESC,memory_id",
+        "importance": "importance DESC,sequence DESC,memory_id",
+        "confidence": "confidence DESC,sequence DESC,memory_id",
+        "recall": "recall_count DESC,sequence DESC,memory_id",
+        "alphabetical": "lower(text),memory_id",
+    }[sort]
     with c.db() as db:
         searches, hits = db.execute(
             "SELECT count(*),coalesce(sum(hit),0) FROM activity WHERE ts>=?", (since,)
@@ -84,7 +99,7 @@ def overview(
                 (SELECT count(*) FROM sources WHERE sources.id=inbox.id) AS confirmations
                 FROM inbox WHERE state=? AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
-                ORDER BY created DESC,id LIMIT 31 OFFSET ?""",
+                ORDER BY """ + inbox_order + """ LIMIT 31 OFFSET ?""",
                 ("pending" if status == "conflict" else status, status, q, scope, scope, offset),
             ).fetchall()
             rows = [dict(r) for r in rows]
@@ -104,8 +119,8 @@ def overview(
                 json_extract(payload_json,'$.volatility') AS volatility,
                 recall_count,adopted FROM memory_nodes
                 WHERE (status=? OR (?='archive' AND status IN ('expired','superseded','retracted')))
-                AND instr(lower(text),lower(?)) AND (?='' OR scope=?) ORDER BY sequence DESC,memory_id
-                LIMIT 31 OFFSET ?""",
+                AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
+                ORDER BY """ + memory_order + """ LIMIT 31 OFFSET ?""",
                 (status, status, q, scope, scope, offset),
             )
             rows = [dict(zip((col[0] for col in cursor.description), r)) for r in cursor]
@@ -163,6 +178,31 @@ def configure(request: Request, options: Options):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return options
+
+@router.get("/global-options")
+def global_options(request: Request):
+    path = request.app.state.global_options_path
+    if not path.exists():
+        return Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
+    return Options.model_validate_json(path.read_text("utf8"))
+
+@router.post("/global-options")
+def save_global_options(request: Request, options: Options):
+    path = request.app.state.global_options_path
+    path.write_text(options.model_copy(update={"inherit_global": False}).model_dump_json(), "utf8")
+    return options
+
+@router.post("/global-options/reset")
+def reset_global_options(request: Request):
+    options = Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
+    request.app.state.global_options_path.write_text(options.model_dump_json(), "utf8")
+    return options
+
+@router.post("/global-options/follow")
+def follow_global_options(request: Request):
+    current = request.app.state.center.options().model_copy(update={"inherit_global": True})
+    request.app.state.center.put("options", current.model_dump_json())
+    return current
 
 
 @router.post("/add")

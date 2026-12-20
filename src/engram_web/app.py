@@ -142,6 +142,7 @@ def create_app(ledger_dir: Path,
     app.state.dream_job.config_path = config_path
     app.state.deepdream_job.config_path = config_path
     app.state.config_path = config_path
+    app.state.global_options_path = ledger_dir.parent / ".engram-global-options.json"
     app.state.space_id = space_id
     @app.get("/api/bootstrap-status")
     def bootstrap_status():
