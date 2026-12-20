@@ -276,7 +276,7 @@ def remote_events(root, branch, *, required):
         raise ls.SyncError("远端文件列表不完整，已停止")
     files = [f for f in tree["tree"] if f["type"] != "tree"]
     if branch == sync_branch() and any(
-        not re.fullmatch(r"ledger/(?:events|\d{4}-\d{2})\.jsonl", f["path"])
+        not re.fullmatch(r"ledger/[^/]+\.jsonl", f["path"])
         for f in files
     ):
         raise ls.SyncError("专用分支内容不符合预期")
