@@ -221,6 +221,34 @@ class Center:
                 with self.db() as db:
                     db.execute("DELETE FROM imports WHERE id IN (SELECT id FROM jobs)")
                     db.execute("DELETE FROM jobs")
+            if opt.confirm:
+                self._auto_resolve_gateway_pending()
+
+    def _auto_resolve_gateway_pending(self):
+        """Let the extraction/adjudication result decide gateway candidates.
+
+        The confirm switch is an AI decision mode, not a two-session threshold.
+        Manual notes and history imports remain outside this path.
+        """
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT id FROM inbox WHERE state='pending' AND origin='gateway'"
+            ).fetchall()
+        for row in rows:
+            mid = row[0]
+            with self.db() as db:
+                decision_row = db.execute(
+                    "SELECT body FROM decisions WHERE id=?", (mid,)
+                ).fetchone()
+            decision = json.loads(decision_row[0]) if decision_row else None
+            try:
+                if decision and decision.get("relation") in ("conflict", "correction"):
+                    action = "auto" if self.options().correct else "reject"
+                else:
+                    action = "accept"
+                self.review(mid, action)
+            except (ValueError, sqlite3.Error):
+                continue
 
     def propose(
         self,
@@ -307,16 +335,24 @@ class Center:
                     db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, quote))
                 n = db.execute("SELECT count(*) FROM sources WHERE id=?", (mid,)).fetchone()[0]
                 conflict = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
-            if status == "pending" and needs_review:
+            auto_gateway = self.options().confirm and origin == "gateway"
+            if (
+                status == "pending" and auto_gateway and fields.get("valid_until")
+                and fields["valid_until"] < normalize_ts(datetime.now(UTC).isoformat())
+            ):
+                return self.review(mid, "reject")
+            if status == "pending" and needs_review and not auto_gateway:
                 return status
             if status == "pending" and conflict:
                 if decision and decision["auto"] and self.options().correct and origin == "gateway":
                     return self.review(mid, "auto")
+                if self.options().confirm and origin == "gateway":
+                    return self.review(mid, "reject")
                 return status
             if manual and status == "rejected":
                 raise ValueError("已拒绝过相同内容，请在已拒绝列表恢复")
             if status == "pending" and (
-                manual or (n >= 2 and self.options().confirm and origin != "history")
+                manual or (self.options().confirm and origin == "gateway")
             ):
                 return self.review(mid, "accept")
             return status
