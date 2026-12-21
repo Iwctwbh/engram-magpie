@@ -86,24 +86,23 @@ def capture(ledger, config=None):
     from engram.machine_config import space_config
     """Accept a single event on stdin while the web snapshot is still loading."""
     from .api.center import Event, bridge_scope
-    from .core.center import Center, digest
+    from .core.center import Center
+    from .core.gateway_evidence import capture as capture_turn
 
     event = Event.model_validate_json(sys.stdin.buffer.read(65536))
     from .core.spaces import authorize, identity, owner_name, user_folder
 
     authorize(event.key)
     identity(event.key_name)
+    global_options = ledger.parent / ".engram-global-options.json"
     if event.key_name != owner_name(ledger):
         ledger = user_folder(ledger, event.key_name) / "ledger"
         config = space_config(ledger.parent)
-    center = Center(SimpleNamespace(ledger_dir=ledger, config_path=config or config_path()))
+    center = Center(SimpleNamespace(ledger_dir=ledger, config_path=config or config_path(),
+                                    global_options_path=global_options))
     scope = bridge_scope(center, event)
-    result = center.enqueue(
-        scope,
-        event.text,
-        digest(event.session) if event.session else "",
-        provenance=event.provenance(),
-    )
+    result, source = capture_turn(center, event, scope)
+    center.track_gateway("capture", scope, result, source)
     if result == "full":
         raise SystemExit(1)
     center.put("last", str(int(time.time())))

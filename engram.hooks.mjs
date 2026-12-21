@@ -208,27 +208,105 @@ function authorized(ctx){return allowedKey(ctx) && process.env.ENGRAM_BRIDGE_TOK
 // Never forward the whole context, headers, key object or reasoning content.
 function metadata(ctx, body) {
   const result = {};
+  // A forwarded request's immediate agent is often just "magpie". The
+  // first hop is the originating Magpie computer, not the gateway host.
+  const caller = ctx.caller;
+  const original = typeof caller?.agent === "string" && caller.agent.trim();
   for (const [field, value] of Object.entries({
     model: ctx.model,
-    agent: ctx.agent,
+    agent: original || ctx.agent,
+    via_agent: original && original !== ctx.agent ? ctx.agent : "",
+    device: Array.isArray(caller?.via) ? caller.via[0] : undefined,
     protocol: ctx.protocol,
     key_name: ctx.key?.name,
     reasoning_effort: body.reasoning_effort ?? body.reasoning?.effort,
   })) {
-    if (typeof value === "string" && value.trim() && value.length <= 240)
+    if (typeof value === "string" && value.trim() && value.length <= 240 && !/[\x00-\x1f\x7f]/.test(value))
       result[field] = value.trim();
   }
+  result.cwd = typeof ctx.cwd === "string" && ctx.cwd.length <= 1200 ? ctx.cwd.trim() : "";
+  result.session = typeof ctx.session === "string" && ctx.session && ctx.session.length + ctx.key.id.length < 300
+    ? ctx.key.id + ":" + ctx.session : "";
   return result;
 }
 
-function event(text, ctx) {
+function recordReplyModel(reply, ctx) {
+  const model = reply?.model ?? reply?.response?.model ?? reply?.modelVersion;
+  if (typeof model === "string" && model.trim() && model.length <= 240 && model.trim() !== ctx.state.engramMetadata.model)
+    ctx.state.engramMetadata.response_model = model.trim();
+}
+
+// Never serialize whole replies, reasoning blocks, tool arguments, images or
+// transcripts. Only visible text and the trailing batch of actual tool results
+// can leave the hook, and only after the paired backend has opted this user in.
+function excerpt(value, limit) {
+  if (typeof value !== "string") return "";
+  if (/\[engram-(?:context|internal)\]|data:image\/|-----BEGIN .*KEY|Bearer\s+\S+|sk-[\w-]{10,}|github_pat_|gh[pousr]_\w{12,}|(?:api[_ -]?key|token|secret|password|密钥|密码)["']?\s*[:=：]/i.test(value)) return "";
+  return value.trim().slice(0, limit);
+}
+
+function visibleText(value, limit) {
+  if (typeof value === "string") return excerpt(value, limit);
+  if (!Array.isArray(value)) return "";
+  return value.filter(p => !p?.thought && (!p?.type || ["text","output_text"].includes(p.type)))
+    .map(p => excerpt(p?.text, limit)).filter(Boolean).join("\n").slice(0, limit);
+}
+
+function replyText(reply) {
+  const message = reply?.choices?.[0]?.message;
+  const output = reply?.output ?? reply?.response?.output;
+  const content = Array.isArray(output)
+    ? output.filter(p => p?.type === "message" && (!p.role || p.role === "assistant"))
+      .flatMap(p => Array.isArray(p.content) ? p.content : [])
+    : message?.content ?? reply?.content ?? reply?.candidates?.[0]?.content?.parts ??
+      reply?.output_text ?? reply?.text;
+  return visibleText(content, 2400);
+}
+
+function callIds(reply) {
+  const blocks = [
+    ...(reply?.output ?? reply?.response?.output ?? []),
+    ...(reply?.choices?.[0]?.message?.tool_calls ?? []),
+    ...(Array.isArray(reply?.content) ? reply.content : []),
+    ...(reply?.candidates?.[0]?.content?.parts ?? []),
+  ];
+  return blocks.filter(b => b?.functionCall || ["function_call","custom_tool_call","function","tool_use"].includes(b?.type))
+    .map(b => b.call_id ?? b.functionCall?.id ?? b.id)
+    .filter(id => typeof id === "string" && id && id.length <= 300).slice(0, 32);
+}
+
+function trailingResults(input) {
+  if (!Array.isArray(input)) return [];
+  const results = [];
+  for (let i = input.length - 1; i >= 0 && results.length < 32; i--) {
+    const item = input[i];
+    if (item?.role === "tool") {
+      results.push([item.tool_call_id, item.content]);
+    } else if (["function_call_output","custom_tool_call_output"].includes(item?.type)) {
+      results.push([item.call_id, item.output]);
+    } else {
+      const parts = item?.content ?? item?.parts;
+      if (!Array.isArray(parts)) break;
+      for (const part of parts) {
+        if (part?.type === "tool_result") results.push([part.tool_use_id, part.content]);
+        else if (part?.functionResponse) {
+          const response = part.functionResponse;
+          results.push([response.id, response.response?.output ?? response.response?.text]);
+        }
+      }
+      break;
+    }
+  }
+  return results.slice(0,32);
+}
+
+function event(text, ctx, extra = {}) {
   return {
     text,
     key: ctx.key.id,
     gateway: true,
     ...ctx.state.engramMetadata,
-    cwd: ctx.cwd || "",
-    session: ctx.session ? ctx.key.id + ":" + ctx.session : "",
+    ...extra,
   };
 }
 
@@ -244,11 +322,11 @@ async function fallback(ctx) {
     child.on("error", () => resolve(false));
     child.on("exit", code => resolve(code === 0));
     child.stdin.on("error", () => resolve(false));
-    child.stdin.end(JSON.stringify(event(ctx.state.engram,ctx)));
+    child.stdin.end(JSON.stringify(event(ctx.state.engram,ctx,ctx.state.engramCapture || {})));
   });
 }
 
-async function bridge(operation, text, ctx, { port, token }) {
+async function bridge(operation, text, ctx, { port, token }, extra = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return;
   const configured = Number(ctx.options?.gatewayTimeoutMs || 1000);
   const timeout = AbortSignal.timeout(
@@ -264,7 +342,7 @@ async function bridge(operation, text, ctx, { port, token }) {
         Authorization: "Bearer " + token,
       },
       signal: ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout,
-      body: JSON.stringify(event(text,ctx)),
+      body: JSON.stringify(event(text,ctx,extra)),
     },
   );
   if (!res.ok) throw Error("bridge unavailable");
@@ -272,10 +350,9 @@ async function bridge(operation, text, ctx, { port, token }) {
 }
 
 export async function onRequest(body, ctx) {
-  if (!ctx || typeof ctx.query !== "string") return;
-  const query = ctx.query.trim();
-  if (!query || query.length > 4000 || query.includes("[engram-context]") || query.includes("[engram-internal]"))
-    return;
+  if (!ctx || !allowedKey(ctx)) return;
+  const query = typeof ctx.query === "string" ? ctx.query.trim() : "";
+  if (query.includes("[engram-context]") || query.includes("[engram-internal]")) return;
   const field = {
     chat: "messages",
     anthropic: "messages",
@@ -288,28 +365,41 @@ export async function onRequest(body, ctx) {
   const last = simple
     ? { role: "user", content: input }
     : Array.isArray(input) && input.at(-1);
-  if (last?.role !== "user") return;
-  const parts = last.content ?? last.parts;
-  if (
-    Array.isArray(parts) &&
-    parts.some((p) => p.type === "tool_result" || p.functionResponse)
-  )
-    return;
-  const texts = Array.isArray(parts)
-    ? parts.map((p) => p.text).filter(Boolean)
-    : [parts];
-  if (!texts.some((t) => typeof t === "string" && t.includes(query))) return;
-  if (!allowedKey(ctx)) return;
+  const results = trailingResults(input);
+  const parts = last?.content ?? last?.parts;
+  const texts = Array.isArray(parts) ? parts.map(p => p?.text) : [parts];
+  const userTurn = !results.length && last?.role === "user" && query && query.length <= 4000 &&
+    texts.some(t => typeof t === "string" && t.includes(query));
+  if (!userTurn && (!results.length || !ctx.session || results.some(([id]) =>
+      typeof id !== "string" || !id || id.length > 300))) return;
   ctx.state.engramKey = ctx.key.id;
   ctx.state.engramMetadata = metadata(ctx, body);
-  const config = await connection(ctx, query);
+  const bridgeQuery = userTurn ? query : "[engram-session]";
+  // Do not arm the offline text-only fallback for an unmatched tool result.
+  const config = await connection(userTurn ? ctx : {...ctx, state: {}}, bridgeQuery);
   if (!config) return;
-  ctx.state.engram = query;
   ctx.state.engramPort = config.port;
   ctx.state.engramPid = config.pid;
   ctx.state.engramProfile = config.profile;
+  if (!userTurn) {
+    try {
+      const match = await bridge("evidence", bridgeQuery, ctx, config, {
+        evidence_action: "resume", call_ids: results.map(([id]) => id),
+      });
+      if (match?.state !== "matched" || !/^[a-f0-9]{32}$/.test(match.turn)) return;
+      ctx.state.engram = bridgeQuery;
+      ctx.state.engramTurn = match.turn;
+      ctx.state.engramContext = true;
+      ctx.state.engramEvents = results.map(([,value]) => visibleText(value, 1600)).filter(Boolean).slice(0,8);
+    } catch {
+      // An unpaired continuation must never be learned as a user message.
+    }
+    return;
+  }
+  ctx.state.engram = query;
   try {
     const result = await bridge("recall", query, ctx, config);
+    ctx.state.engramContext = result?.capture_context === true;
     if (!result?.context) {
       ctx.report?.("empty", 0);
       return;
@@ -334,21 +424,40 @@ export async function onRequest(body, ctx) {
   }
 }
 
-export async function onResponse(_reply, ctx) {
+export async function onResponse(reply, ctx) {
   if (!ctx?.success || !ctx.state?.engram || !allowedKey(ctx) ||
       ctx.key.id !== ctx.state.engramKey || ctx.key.name !== ctx.state.engramMetadata?.key_name) return;
   try {
+    recordReplyModel(reply, ctx);
     const config = await connection(ctx, ctx.state.engram);
     if (config) {
       if (config.port !== ctx.state.engramPort ||
           (ctx.state.engramProfile ? config.profile !== ctx.state.engramProfile :
             config.pid !== ctx.state.engramPid)) return;
-      const result = await bridge("capture", ctx.state.engram, ctx, config);
+      const extra = {};
+      if (ctx.state.engramContext) {
+        if (ctx.state.engramTurn) {
+          extra.turn = ctx.state.engramTurn;
+          extra.events = ctx.state.engramEvents;
+        }
+        const calls = callIds(reply);
+        if (calls.length && ctx.state.engramMetadata.session) {
+          const staged = await bridge("evidence", ctx.state.engram, ctx, config, {
+            ...extra, evidence_action: extra.turn ? "append" : "begin", call_ids: calls,
+          });
+          if (staged?.state === "staged" || extra.turn) return;
+        } else {
+          extra.reply = replyText(reply);
+        }
+      }
+      ctx.state.engramCapture = extra;
+      const result = await bridge("capture", ctx.state.engram, ctx, config, extra);
       if (result?.state === "full") ctx.report?.("unavailable", 0);
       return;
     }
   } catch {
     // A timed-out capture can be retried safely using the same event digest.
   }
+  if (ctx.state.engramTurn && !ctx.state.engramCapture) return;
   if (!await fallback(ctx).catch(() => false)) ctx.report?.("unavailable", 0);
 }

@@ -60,6 +60,10 @@ def manage(request, change):
                 update.update(learn=change.mode == "learn", buffer=change.mode == "buffer")
             if change.recall is not None:
                 update["recall"] = change.recall
+            # An explicit per-user model change must not silently read the
+            # old global model back when the worker reloads its options.
+            if any(getattr(opt, name) != value for name, value in update.items()):
+                update["inherit_global"] = False
             opt = opt.model_copy(update=update)
             try:
                 c.configure(opt)

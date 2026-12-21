@@ -15,14 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from engram.application.candidates import submit
 from engram.domain.times import normalize_ts
 from engram.dream import ai_client
+from engram.machine_config import ledger_setting, managed
 from engram.paths import outbox_root
-from engram.machine_config import managed, ledger_setting
 from engram.provenance import writer_context
 from engram.query.analysis import RetrievalConfig
 from engram.query.context import ContextPackager
 from engram.query.retrieval import RetrievalService
 
-from . import adjudication, ledger_sync, magpie, observations
+from . import adjudication, automation, ledger_sync, magpie, observations
 
 
 class Route(BaseModel):
@@ -43,6 +43,7 @@ class Options(BaseModel):
     recall: bool = False
     digest: bool = False
     learn: bool = False
+    capture_context: bool = False
     buffer: bool = False
     confirm: bool = False
     semantic: bool = False
@@ -67,7 +68,7 @@ def sensitive(text):
     return bool(
         re.search(
             r"(?i)sk-[\w-]{10,}|gh[pousr]_\w{12,}|github_pat_|bearer\s+\S+|-----BEGIN .*KEY|"
-            r"(?:password|token|api[_ -]?key|secret|密码|密钥)\s*[:=：]\s*\S+|"
+            r"""(?:password|token|api[_ -]?key|secret|密码|密钥)["']?\s*[:=：]\s*\S+|"""
             r"不要记住|不要保存|不记录|别记住|do not (save|remember)|don't remember",
             text,
         )
@@ -119,6 +120,14 @@ class Center:
                     DELETE FROM gateway_meta WHERE stage='candidate' AND id=NEW.id;
                 END;
                 CREATE TABLE IF NOT EXISTS decisions(id TEXT PRIMARY KEY,body TEXT);
+                CREATE TABLE IF NOT EXISTS ai_tasks(
+                    id TEXT PRIMARY KEY,due INTEGER,expires INTEGER,reason TEXT,attempt INTEGER DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS ai_log(
+                    ts INTEGER,id TEXT,scope TEXT,action TEXT,reason TEXT,score REAL);
+                CREATE TABLE IF NOT EXISTS gateway_log(
+                    ts INTEGER,operation TEXT,scope TEXT,result TEXT,hits INTEGER,source TEXT);
+                CREATE TABLE IF NOT EXISTS recent_turns(
+                    id TEXT PRIMARY KEY, ts INTEGER, body TEXT);
                 CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,ts INTEGER);
                 CREATE TABLE IF NOT EXISTS activity(ts INTEGER,hit INTEGER);
@@ -147,6 +156,17 @@ class Center:
             return ledger_setting(self.settings_path, self.state.ledger_dir, key, value)
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
+
+    def track_gateway(self, operation, scope, result, provenance, hits=None):
+        """Diagnostics stay in this user's local DB. Never copy a query or key into the log."""
+        context = {} if result in ("disabled", "skipped") else automation.source(provenance)
+        context.pop("session_digest", None)
+        with self.db() as db:
+            db.execute(
+                "INSERT INTO gateway_log VALUES(?,?,?,?,?,?)",
+                (int(time.time()), operation, scope, result, hits, json.dumps(context, ensure_ascii=False)),
+            )
+            db.execute("DELETE FROM gateway_log WHERE rowid <= (SELECT max(rowid) FROM gateway_log)-20")
 
     def options(self):
         saved = self.get("options")
@@ -183,8 +203,9 @@ class Center:
         with self.lock:
             if opt.sync_repo and opt.sync_repo != self.sync_target():
                 raise ValueError("仅允许同步到服务端指定的 GitHub 仓库")
-            if opt.correct and not opt.reconcile:
-                raise ValueError("先开启语义去重与冲突检测")
+            # "confirm" is the legacy wire name for the single automatic mode.
+            # Never enable learning or remote model access during a migration.
+            opt = opt.model_copy(update={"correct": opt.confirm, "reconcile": opt.confirm})
             if len({r.project for r in opt.routes}) != len(opt.routes):
                 raise ValueError("同一项目的路径请合并到一条规则")
             if opt.learn and opt.buffer:
@@ -207,8 +228,10 @@ class Center:
                 ):
                     self.put(name + "_since", str(time.time()))
             self.put("options", opt.model_dump_json())
-            if (before.learn, before.magpie_model, before.model) != (
+            if (before.learn, before.confirm, before.capture_context, before.magpie_model, before.model) != (
                 opt.learn,
+                opt.confirm,
+                opt.capture_context,
                 opt.magpie_model,
                 opt.model,
             ):
@@ -221,34 +244,8 @@ class Center:
                 with self.db() as db:
                     db.execute("DELETE FROM imports WHERE id IN (SELECT id FROM jobs)")
                     db.execute("DELETE FROM jobs")
-            if opt.confirm:
-                self._auto_resolve_gateway_pending()
-
-    def _auto_resolve_gateway_pending(self):
-        """Let the extraction/adjudication result decide gateway candidates.
-
-        The confirm switch is an AI decision mode, not a two-session threshold.
-        Manual notes and history imports remain outside this path.
-        """
-        with self.db() as db:
-            rows = db.execute(
-                "SELECT id FROM inbox WHERE state='pending' AND origin='gateway'"
-            ).fetchall()
-        for row in rows:
-            mid = row[0]
-            with self.db() as db:
-                decision_row = db.execute(
-                    "SELECT body FROM decisions WHERE id=?", (mid,)
-                ).fetchone()
-            decision = json.loads(decision_row[0]) if decision_row else None
-            try:
-                if decision and decision.get("relation") in ("conflict", "correction"):
-                    action = "auto" if self.options().correct else "reject"
-                else:
-                    action = "accept"
-                self.review(mid, action)
-            except (ValueError, sqlite3.Error):
-                continue
+            effective = self.options()
+            automation.schedule(self, effective.confirm, learning=effective.learn)
 
     def propose(
         self,
@@ -261,6 +258,7 @@ class Center:
         decision=None,
         provenance=None,
         fields=None,
+        evidence=None,
     ):
         text = text.strip()
         if not text or sensitive(text + " " + quote):
@@ -269,92 +267,73 @@ class Center:
         window = (fields.get("valid_from"), fields.get("valid_until"))
         mid = digest(scope, " ".join(text.split()).casefold(), *(window if any(window) else ()))
         with self.lock:
+            if manual:
+                origin = "manual"
+            auto = origin == "gateway" and self.options().confirm
             if fields:
                 with self.state.snapshots.lease() as snap:
-                    old = observations.holder(snap.conn, scope, fields)
-                if old and (old[1] != text or any(window)):
-                    decision = observations.collision(old, decision)
+                    owner = observations.holder(snap.conn, scope, fields)
+                if owner and (owner[1] != text or any(window)) and (not auto or not decision):
+                    decision = observations.collision(owner, decision)
             with self.db() as db:
+                # A suggestion/import must never become eligible for automatic
+                # review merely because it has the same text as a gateway turn.
+                previous = db.execute("SELECT origin,state FROM inbox WHERE id=?", (mid,)).fetchone()
+                if previous and previous["origin"] != origin:
+                    if previous["state"] == "rejected":
+                        return "rejected"
+                    mid = digest(mid, origin)
                 if (
-                    decision
-                    and decision["relation"] == "equivalent"
+                    not auto and decision and decision["relation"] == "equivalent"
                     and decision["kind"] == "pending"
                     and db.execute(
-                        "SELECT 1 FROM inbox WHERE id=? AND state='pending' AND scope=? AND text=?",
-                        (decision["target"], scope, decision["old"]),
+                        "SELECT 1 FROM inbox WHERE id=? AND origin=? AND state='pending' AND scope=? AND text=?",
+                        (decision["target"], origin, scope, decision["old"]),
                     ).fetchone()
                 ):
                     mid = decision["target"]
                     decision = None
-                inserted = db.execute(
+                db.execute(
                     "INSERT OR IGNORE INTO inbox VALUES(?,?,?,?,?,?,?)",
-                    (
-                        mid,
-                        scope,
-                        text,
-                        quote,
-                        "pending",
-                        int(time.time()),
-                        "manual" if manual else origin,
-                    ),
-                )
-                if inserted.rowcount and fields:
-                    db.execute("INSERT INTO attributes VALUES(?,?)", (mid, json.dumps(fields)))
-                stored = db.execute("SELECT body FROM attributes WHERE id=?", (mid,)).fetchone()
-                needs_review = (
-                    bool(
-                        fields.get("valid_until")
-                        and fields["valid_until"] < normalize_ts(datetime.now(UTC).isoformat())
-                    )
-                    or fields.get("level") == "core"
-                    or bool(stored and json.loads(stored[0]).get("level") == "core")
+                    (mid, scope, text, quote, "pending", int(time.time()), origin),
                 )
                 status = db.execute("SELECT state FROM inbox WHERE id=?", (mid,)).fetchone()[0]
-                if status == "pending" and decision:
-                    if decision["relation"] == "equivalent" and decision["kind"] == "active":
-                        with self.state.snapshots.lease() as snap:
-                            if snap.conn.execute(
-                                "SELECT 1 FROM memory_nodes WHERE memory_id=? AND scope=? AND text=? AND status='active'",
-                                (decision["target"], scope, decision["old"]),
-                            ).fetchone():
-                                db.execute("UPDATE inbox SET state='duplicate' WHERE id=?", (mid,))
-                                db.execute(
-                                    "INSERT OR REPLACE INTO decisions VALUES(?,?)",
-                                    (mid, json.dumps(decision)),
-                                )
-                                return "duplicate"
-                    db.execute(
-                        "INSERT OR REPLACE INTO decisions VALUES(?,?)", (mid, json.dumps(decision))
-                    )
-                if provenance and status == "pending" and origin == "gateway" and not manual:
-                    db.execute(
-                        "INSERT OR IGNORE INTO gateway_meta VALUES('candidate',?,?,?)",
-                        (mid, session, json.dumps(provenance)),
-                    )
-                if session and status == "pending":
-                    db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, quote))
-                n = db.execute("SELECT count(*) FROM sources WHERE id=?", (mid,)).fetchone()[0]
-                conflict = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
-            auto_gateway = self.options().confirm and origin == "gateway"
-            if (
-                status == "pending" and auto_gateway and fields.get("valid_until")
-                and fields["valid_until"] < normalize_ts(datetime.now(UTC).isoformat())
-            ):
-                return self.review(mid, "reject")
-            if status == "pending" and needs_review and not auto_gateway:
-                return status
-            if status == "pending" and conflict:
-                if decision and decision["auto"] and self.options().correct and origin == "gateway":
-                    return self.review(mid, "auto")
-                if self.options().confirm and origin == "gateway":
-                    return self.review(mid, "reject")
-                return status
-            if manual and status == "rejected":
-                raise ValueError("已拒绝过相同内容，请在已拒绝列表恢复")
-            if status == "pending" and (
-                manual or (self.options().confirm and origin == "gateway")
-            ):
+                if manual and status == "rejected":
+                    raise ValueError("已拒绝过相同内容，请在已拒绝列表恢复")
+                if status in ("pending", "assessing", "observing"):
+                    if fields:
+                        db.execute("INSERT OR IGNORE INTO attributes VALUES(?,?)", (mid, json.dumps(fields)))
+                    stored = db.execute("SELECT body FROM attributes WHERE id=?", (mid,)).fetchone()
+                    fields = json.loads(stored[0]) if stored else {}
+                    if decision:
+                        db.execute("INSERT OR REPLACE INTO decisions VALUES(?,?)", (mid, json.dumps(decision)))
+                    if provenance and origin == "gateway":
+                        meta = dict(provenance)
+                        if evidence:
+                            meta["_evidence"] = evidence[:24]
+                        db.execute(
+                            "INSERT OR IGNORE INTO gateway_meta VALUES('candidate',?,?,?)",
+                            (mid, session, json.dumps(meta, ensure_ascii=False)),
+                        )
+                    if session:
+                        statement = (provenance or {}).get("_question", quote)
+                        db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, statement))
+                elif auto and status in ("accepted", "duplicate"):
+                    stored = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
+                    known = json.loads(stored[0]) if stored else {}
+                    if status == "accepted":
+                        known = {"kind": "active", "target": "mem-" + mid[:32], "old": text}
+                    if automation.reinforce(self, known, scope, session, quote, provenance or {}):
+                        automation.log(db, mid, scope, "duplicate", "新增独立会话证据")
+                    else:
+                        automation.log(db, mid, scope, "duplicate", "已有相同记忆，未重复计入证据")
+                    return status
+                else:
+                    return status
+            if manual:
                 return self.review(mid, "accept")
+            if auto:
+                return automation.resolve(self, mid, decision, fields)
             return status
 
     def revise(self, mid, text):
@@ -380,11 +359,12 @@ class Center:
             db.execute("UPDATE inbox SET state='rejected' WHERE id=?", (mid,))
         return new_id
 
-    def review(self, mid, action):
+    def review(self, mid, action, *, automatic=False, link=None):
         with self.lock:
             with self.db() as db:
                 row = db.execute("SELECT * FROM inbox WHERE id=?", (mid,)).fetchone()
-                if not row or row["state"] not in ("pending", "rejected"):
+                permitted = ("pending", "assessing", "observing") if automatic else ("pending", "rejected")
+                if not row or row["state"] not in permitted or (automatic and row["origin"] != "gateway"):
                     raise ValueError("候选已处理或不存在")
                 record = db.execute("SELECT body FROM attributes WHERE id=?", (mid,)).fetchone()
                 fields = json.loads(record[0]) if record else {}
@@ -393,7 +373,7 @@ class Center:
                     status = "rejected" if action == "reject" else "pending"
                     db.execute("UPDATE inbox SET state=? WHERE id=?", (status, mid))
                     return status
-            if row["state"] != "pending":
+            if not automatic and row["state"] != "pending":
                 raise ValueError("请先恢复已拒绝的候选")
             replace = None
             now = normalize_ts(datetime.now(UTC).isoformat())
@@ -409,7 +389,7 @@ class Center:
                 if not previous:
                     raise ValueError("缺少冲突依据")
                 replace = json.loads(previous[0])
-                if replace["kind"] != "active":
+                if replace.get("kind") != "active":
                     raise ValueError("请先处理关联的待确认记忆")
                 with self.state.snapshots.lease() as snap:
                     old = snap.conn.execute(
@@ -436,15 +416,15 @@ class Center:
                         (mid,),
                     ).fetchall()
                 if meta:
-                    provenance = json.loads(meta[0]["body"])
+                    provenance = {k: v for k, v in json.loads(meta[0]["body"]).items() if not k.startswith("_")}
                     if len(meta) > 1:
                         provenance["gateway_sources"] = [
-                            {"session_digest": item["session"], **json.loads(item["body"])}
+                            {"session_digest": item["session"], **automation.source(json.loads(item["body"]))}
                             for item in meta
                         ]
             token = writer_context.set(provenance or None)
             try:
-                status = self.commit(row, replace, fields)
+                status = self.commit(row, replace, fields, link=link)
             finally:
                 writer_context.reset(token)
             with self.db() as db:
@@ -454,7 +434,7 @@ class Center:
                     db.execute("DELETE FROM sources WHERE id=?", (mid,))
             return status
 
-    def commit(self, row, replace=None, fields=None):
+    def commit(self, row, replace=None, fields=None, *, link=None):
         fields = fields or {}
         key = row["id"][:32]
         eid = "ev-" + key
@@ -467,6 +447,13 @@ class Center:
             if old:
                 return "duplicate" if any(r[0] == "active" for r in old) else "rejected"
             owner = observations.holder(snap.conn, row["scope"], fields)
+            if (owner and link and link.get("relation") == "complementary"
+                    and link.get("target") == owner[0] and owner[1] == link.get("old")
+                    and owner[5] == "active"):
+                # A second detail on the same topic may coexist. Preserve the
+                # original key and make the linked detail independently addressable.
+                fields = {**fields, "semantic_key": fields["semantic_key"] + ".detail." + key[:12]}
+                owner = observations.holder(snap.conn, row["scope"], fields)
             if owner and (not replace or owner[0] != replace["target"]):
                 # A different pending observation might have won the key since extraction.
                 with self.db() as db:
@@ -484,10 +471,23 @@ class Center:
                 "SELECT session,quote FROM sources WHERE id=? ORDER BY rowid LIMIT 2",
                 (row["id"],),
             ).fetchall()
+            gateway_evidence = []
+            if row["origin"] == "gateway":
+                meta = db.execute(
+                    "SELECT body FROM gateway_meta WHERE stage='candidate' "
+                    "AND id=? ORDER BY rowid LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                if meta:
+                    try:
+                        gateway_evidence = json.loads(meta[0]).get("_evidence", [])
+                    except (TypeError, ValueError, AttributeError):
+                        gateway_evidence = []
+        via_tool = (writer_context.get() or {}).get("evidence_kind") == "tool_event"
         evidence = [
             {
                 "evidence_id": eid + "-" + str(i),
-                "kind": "user_statement",
+                "kind": "user_question" if via_tool else "user_statement",
                 "locator": src["session"]
                 if src["session"].startswith("history:")
                 else "gateway:" + src["session"],
@@ -502,6 +502,22 @@ class Center:
                 "note": row["quote"],
             }
         ]
+        if via_tool and not sources:
+            evidence = []
+        # Only cited excerpts of the current turn may enter permanent history.
+        seen_evidence = {item["evidence_id"] for item in evidence}
+        for index, item in enumerate(gateway_evidence[:24]):
+            if not isinstance(item, dict) or not item.get("note"):
+                continue
+            evidence_id = f"{eid}-context-{index}"
+            if evidence_id in seen_evidence:
+                continue
+            evidence.append({
+                "evidence_id": evidence_id,
+                "kind": str(item.get("kind") or "tool_event"),
+                "locator": str(item.get("locator") or ("gateway:" + key)),
+                "note": str(item["note"])[:10000],
+            })
         fact = {
             "memory_id": "mem-" + key,
             "type": "fact",
@@ -515,12 +531,17 @@ class Center:
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
         }
+        fact["capture_origin"] = row["origin"]
+        context = automation.source(writer_context.get() or {})
+        if context:
+            fact["gateway_context"] = context
         if fields:
             fact["lifecycle"] = "engram-center"
-        changes = []
+        retire = []
+        links = []
         if replace:
             fact["supersedes"] = [replace["target"]]
-            changes = [
+            retire = [
                 {
                     "kind": "supersede",
                     "payload": {
@@ -529,6 +550,8 @@ class Center:
                         "evidence_ids": fact["evidence_ids"],
                     },
                 },
+            ]
+            links = [
                 {
                     "kind": "edge_upsert",
                     "payload": {
@@ -538,28 +561,40 @@ class Center:
                     },
                 },
             ]
+        if link:
+            links = [{"kind": "edge_upsert", "payload": {
+                "src": fact["memory_id"], "dst": link["target"], "relation": "related_to",
+            }}]
         result = submit(
             self.state.ledger_dir,
             [
                 *[{"kind": "evidence_upsert", "payload": e} for e in evidence],
-                *changes[:1],  # Release the old semantic key before installing its replacement.
+                *retire,  # Release any superseded key first.
                 {"kind": "memory_upsert", "payload": fact},
-                *changes[1:],
+                *links,
             ],
             actor="engram-center",
             derived_root=self.state.derived_root,
         )
         if result["pending"]:
             return "queued"
-        if len(result["committed"]) != len(evidence) + 1 + len(changes):
+        if len(result["committed"]) + len(result["duplicate"]) != len(evidence) + 1 + len(retire) + len(links):
             raise ValueError("写入未确认")
         self.state.snapshots.refresh()
         return "accepted"
 
-    def enqueue(self, scope, prompt, session, *, history=False, provenance=None):
+    def enqueue(self, scope, prompt, session, *, history=False, provenance=None, evidence=None):
         if not prompt.strip() or sensitive(prompt):
             return "skipped"
+        # Network retries are idempotent. Reusing a session ID on another
+        # device, or obtaining new tool evidence for the same question, is
+        # not a retry of the original observation.
+        source = provenance or {}
+        caller = [source.get(k) for k in ("gateway_key_id", "device", "workspace", "agent", "model")]
+        tool_notes = [item["note"] for item in evidence or [] if item["kind"] == "tool_event"]
         key = digest(scope, prompt, session)
+        if not history and (any(caller) or tool_notes):
+            key = digest(key, caller, tool_notes)
         with self.lock:
             opt = self.options()
             if not opt.learn and (history or not opt.buffer):
@@ -581,13 +616,41 @@ class Center:
                     (key, session, scope, prompt, int(time.time())),
                 )
                 if inserted.rowcount and provenance and not history:
+                    meta = dict(provenance)
+                    if opt.learn and opt.confirm and session:
+                        # No transcript reads. Only previously learned user turns
+                        # of this same caller, workspace and project can help
+                        # disambiguate a terse follow-up like "make that automatic".
+                        sid = digest(scope, session, meta.get("gateway_key_id"), meta.get("device"),
+                                     meta.get("workspace"), meta.get("agent"))
+                        now = int(time.time())
+                        prior = db.execute(
+                            "SELECT body,ts FROM recent_turns WHERE id=? AND ts>?", (sid, now - 1800)
+                        ).fetchone()
+                        turns = [
+                            turn for turn in (json.loads(prior[0]) if prior else [])
+                            if isinstance(turn, dict) and turn["ts"] > now - 1800
+                        ]
+                        if turns:
+                            meta["_prior"] = [turn["text"] for turn in turns]
+                            meta["_prior_until"] = turns[0]["ts"] + 1800
+                        user_text = prompt
+                        db.execute(
+                            "INSERT OR REPLACE INTO recent_turns VALUES(?,?,?)",
+                            (sid, now, json.dumps([*turns[-1:], {"ts": now, "text": user_text[:600]}],
+                                                  ensure_ascii=False)),
+                        )
+                        db.execute("""DELETE FROM recent_turns WHERE id IN (
+                            SELECT id FROM recent_turns ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET 500)""")
+                    if evidence and opt.learn and opt.capture_context:
+                        meta["_evidence"] = evidence[:24]
                     db.execute(
                         "INSERT INTO gateway_meta VALUES('job',?,?,?)",
-                        (key, session, json.dumps(provenance)),
+                        (key, session, json.dumps(meta, ensure_ascii=False)),
                     )
         return "queued"
 
-    def extract(self, job, opt, *, epoch=None):
+    def extraction_config(self, opt):
         config = (
             magpie.connection(opt.magpie_model)
             if opt.magpie_model
@@ -596,39 +659,78 @@ class Center:
         if opt.model:
             config["model"] = opt.model
         config.setdefault("timeout", 20)
-        doc, _ = ai_client.chat(
-            config,
-            [
-                {
-                    "role": "system",
-                    "content": observations.PROMPT,
-                },
-                {"role": "user", "content": job["prompt"]},
-            ],
-        )
+        return config
+
+    def extract(self, job, opt, *, epoch=None):
+        from .gateway_evidence import support
+
+        config = self.extraction_config(opt)
         with self.db() as db:
             imported = bool(db.execute("SELECT 1 FROM imports WHERE id=?", (job["id"],)).fetchone())
             meta = db.execute(
                 "SELECT body FROM gateway_meta WHERE stage='job' AND id=?", (job["id"],)
             ).fetchone()
+        job_meta = json.loads(meta[0]) if meta else {}
+        job_evidence = job_meta.pop("_evidence", []) if isinstance(job_meta, dict) else []
+        if imported or not opt.capture_context:
+            job_evidence = []
+        prior = job_meta.pop("_prior", [])
+        if job_meta.pop("_prior_until", 0) < time.time():
+            prior = []
+        hint = adjudication.context(job_meta)
+        # Old development builds stored auxiliary input inline. Do not send
+        # it after an upgrade, even if that job was waiting in the queue.
+        message = job["prompt"].partition("\n\n[Engram evidence]\n")[0]
+        prompt = message
+        if hint or job["scope"] != "global" or prior or job_evidence:
+            payload = {
+                "scope": job["scope"], "context": hint, "message": message,
+                "previous_user_turns": prior if opt.confirm and not imported else [],
+            }
+            if job_evidence:
+                payload["turn_evidence"] = [
+                    {"kind": e["kind"], "text": e["note"]} for e in job_evidence
+                ]
+            prompt = json.dumps(payload, ensure_ascii=False)
+        doc, _ = ai_client.chat(config, [
+            {"role": "system", "content": observations.PROMPT},
+            {"role": "user", "content": prompt},
+        ])
         if not isinstance(doc.get("facts"), list):
             raise TypeError("Invalid facts response")
+        if not doc["facts"] and opt.confirm and not imported:
+            with self.db() as db:
+                automation.log(db, job["id"], job["scope"], "skip", "本轮没有需要长期保留的信息")
         for item in doc["facts"][:3]:
             try:
-                text, quote, fields = observations.parse(item, job["scope"], job["prompt"])
+                text, quote, fields = observations.parse(
+                    item, job["scope"], message, evidence=job_evidence
+                )
+                citations = support(item, quote, message, job_evidence, fields)
             except (ValueError, OverflowError):
+                if opt.confirm and not imported:
+                    with self.db() as db:
+                        automation.log(db, job["id"], job["scope"], "skip", "提取结果格式或原文引证无效")
                 continue
-            if (epoch is not None and epoch != self._learning_epoch) or not self.options().learn:
+            if (epoch is not None and epoch != self._learning_epoch) or not opt.learn or self.options() != opt:
                 return
-            decision = (
-                adjudication.classify(self, config, opt, job["scope"], text, quote, fields)
-                if opt.reconcile
-                else None
-            )
+            decision = None
+            fact_meta = dict(job_meta)
+            if quote not in message:
+                fact_meta.update(evidence_kind="tool_event", _question=message[:400])
+            if opt.confirm and not imported:
+                if item.get("decision") in ("defer", "skip"):
+                    decision = {"relation": item["decision"], "auto": False}
+                else:
+                    decision = adjudication.classify(
+                        self, config, opt, job["scope"], text, quote, fields, provenance=job_meta
+                    )
+                    if decision and decision.get("auto") and quote not in message:
+                        decision["auto"] = False
             with self.lock:
                 if (
                     (epoch is not None and epoch != self._learning_epoch)
-                    or not self.options().learn
+                    or not self.options().learn or self.options() != opt
                     or not self.exists(job["id"])
                 ):
                     return
@@ -642,7 +744,8 @@ class Center:
                     origin="history" if imported else "gateway",
                     decision=decision,
                     fields=fields,
-                    provenance=json.loads(meta[0]) if meta and not imported else None,
+                    provenance=fact_meta if fact_meta and not imported else None,
+                    evidence=citations if not imported else None,
                 )
 
     def sync_now(self, *, automatic=False):
@@ -740,8 +843,9 @@ class Center:
         with self.lock:
             opt = self.options()
             epoch = self._learning_epoch
-        if opt.confirm:
-            self._auto_resolve_gateway_pending()
+        automation.tick(self, opt, epoch)
+        if self.options() != opt or self._learning_epoch != epoch:
+            return
         now = datetime.now(UTC).astimezone()
         if time.monotonic() >= self.next_expiry:
             self.next_expiry = time.monotonic() + 60
@@ -810,7 +914,7 @@ class Center:
             ).fetchone()
         if job:
             with self.lock:
-                if epoch != self._learning_epoch or not self.exists(job["id"]):
+                if epoch != self._learning_epoch or opt != self.options() or not self.exists(job["id"]):
                     return
             try:
                 self.extract(job, opt, epoch=epoch)
@@ -826,7 +930,7 @@ class Center:
             # Never acknowledge a response after the user paused learning,
             # even when they already resumed it before the model returned.
             with self.lock, self.db() as db:
-                if epoch != self._learning_epoch:
+                if epoch != self._learning_epoch or self.options() != opt:
                     return
                 db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (job["id"], int(time.time())))
                 db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))

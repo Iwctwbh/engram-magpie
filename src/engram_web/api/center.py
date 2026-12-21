@@ -3,13 +3,16 @@
 import hmac
 import json
 import os
+import re
 import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from ..core import projects
+from engram.paths import atomic_write_text
+
+from ..core import automation, gateway_evidence, projects
 from ..core.center import Options, digest, sensitive
 from ._deps import same_origin
 
@@ -27,6 +30,9 @@ class Event(BaseModel):
     gateway: bool = False
     model: str = Field(default="", max_length=240)
     agent: str = Field(default="", max_length=240)
+    via_agent: str = Field(default="", max_length=240)
+    response_model: str = Field(default="", max_length=240)
+    device: str = Field(default="", max_length=240)
     protocol: str = Field(default="", max_length=240)
     key_name: str = Field(default="", max_length=240)
     reasoning_effort: str = Field(default="", max_length=240)
@@ -35,23 +41,46 @@ class Event(BaseModel):
     project: str = Field(default="", max_length=160)
     text: str = Field(min_length=1, max_length=4000)
     session: str = Field(default="", max_length=300)
+    # Bounded evidence captured by the Magpie hook. These are never treated as
+    # user statements. They are attached to the resulting memory as source
+    # evidence after the extraction model has judged the combined context.
+    reply: str = Field(default="", max_length=10000)
+    events: list[str] = Field(default_factory=list, max_length=8)
+    call_ids: list[str] = Field(default_factory=list, max_length=32)
+    turn: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
+    evidence_action: str = Field(default="", max_length=16)
 
-    def provenance(self):
+    def provenance(self, scope="global"):
         if not self.gateway or not self.key:
             return {}
         fields = {
             "gateway_key_id": self.key,
             "gateway_key_name": self.key_name,
             "agent": self.agent,
+            "via_agent": self.via_agent,
             "model": self.model,
+            "response_model": self.response_model,
+            "device": self.device,
             "protocol": self.protocol,
         }
+        # This path belongs to a remote caller. Never stat it or use it as
+        # proof of identity. An unregistered folder is just a label.
+        workspace = self.cwd.strip()
+        if (re.match(r"^(?:[a-zA-Z]:[\\/]|/|\\\\)", workspace)
+                and "://" not in workspace and "@" not in workspace
+                and workspace.isprintable() and not sensitive(workspace)):
+            fields["workspace"] = workspace
+            fields["workspace_name"] = workspace.replace("\\", "/").rstrip("/").split("/")[-1][:160]
+        if scope.startswith("projects/"):
+            fields["project"] = scope.removeprefix("projects/")
+        if self.session:
+            fields["session_digest"] = digest(self.session)
         if self.reasoning_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max"}:
             fields["reasoning_effort"] = self.reasoning_effort
         return {
             k: v.strip()
             for k, v in fields.items()
-            if v.strip() and v.isprintable() and not sensitive(v)
+            if v.strip() and v.isprintable() and not sensitive(v) and "://" not in v
         }
 
 
@@ -87,36 +116,53 @@ def overview(
             "SELECT count(*),coalesce(sum(hit),0) FROM activity WHERE ts>=?", (since,)
         ).fetchone()
         waiting = db.execute("SELECT count(*) FROM inbox WHERE state='pending'").fetchone()[0]
+        automatic = db.execute("SELECT count(*) FROM ai_tasks").fetchone()[0]
+        decisions = [dict(r) for r in db.execute(
+            "SELECT ts,scope,action,reason,score FROM ai_log ORDER BY rowid DESC LIMIT 20"
+        )]
+        activity = [
+            {**dict(r), "source": json.loads(r["source"])}
+            for r in db.execute(
+                "SELECT ts AS time,operation,scope,result,hits,source FROM gateway_log ORDER BY rowid DESC LIMIT 20"
+            )
+        ]
         jobs, failed = db.execute(
             "SELECT count(*),coalesce(sum(attempt>=3),0) FROM jobs"
         ).fetchone()
         scopes = {r[0] for r in db.execute("SELECT DISTINCT scope FROM inbox")}
-        if status in ("pending", "rejected", "queued", "duplicate", "conflict"):
+        inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic")
+        if inbox_view:
             rows = db.execute(
                 """SELECT id,text,scope,state AS status,quote,origin,
                 (SELECT body FROM attributes WHERE attributes.id=inbox.id) AS attributes,
                 (SELECT body FROM decisions WHERE decisions.id=inbox.id) AS decision,
+                (SELECT body FROM gateway_meta WHERE stage='candidate' AND id=inbox.id ORDER BY rowid LIMIT 1) AS meta,
+                (SELECT reason FROM ai_tasks WHERE id=inbox.id) AS reason,
+                (SELECT expires FROM ai_tasks WHERE id=inbox.id) AS expires,
                 (SELECT count(*) FROM sources WHERE sources.id=inbox.id) AS confirmations
-                FROM inbox WHERE state=? AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
+                FROM inbox WHERE (state=? OR (?='automatic' AND state IN ('assessing','observing')))
+                AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
                 ORDER BY """ + inbox_order + """ LIMIT 31 OFFSET ?""",
-                ("pending" if status == "conflict" else status, status, q, scope, scope, offset),
+                ("pending" if status == "conflict" else status, status, status, q, scope, scope, offset),
             ).fetchall()
             rows = [dict(r) for r in rows]
             for row in rows:
                 row.update(json.loads(row.pop("attributes") or "{}"))
+                row["gatewayContext"] = automation.source(json.loads(row.pop("meta") or "{}"))
     with state.snapshots.lease() as snap:
         conn = snap.conn
         scopes.update(
             r[0]
             for r in conn.execute("SELECT DISTINCT scope FROM memory_nodes WHERE scope IS NOT NULL")
         )
-        if status not in ("pending", "rejected", "queued", "duplicate", "conflict"):
+        if not inbox_view:
             cursor = conn.execute(
                 """SELECT memory_id AS id,text,scope,status,source AS origin,type,level,
                 recorded_at,confidence,importance,semantic_key,valid_from,valid_until,
                 json_extract(payload_json,'$.abstract') AS abstract,
                 json_extract(payload_json,'$.volatility') AS volatility,
+                json_extract(payload_json,'$.gateway_context') AS gatewayContext,
                 recall_count,adopted FROM memory_nodes
                 WHERE (status=? OR (?='archive' AND status IN ('expired','superseded','retracted')))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
@@ -124,6 +170,8 @@ def overview(
                 (status, status, q, scope, scope, offset),
             )
             rows = [dict(zip((col[0] for col in cursor.description), r)) for r in cursor]
+            for row in rows:
+                row["gatewayContext"] = automation.source(json.loads(row["gatewayContext"] or "{}"))
         created, updates = conn.execute(
             """WITH history AS (
             SELECT unixepoch(ts) AS stamp,row_number() OVER (
@@ -155,10 +203,14 @@ def overview(
         "searches": searches,
         "hits": hits,
         "waiting": waiting,
+        "automatic": automatic,
+        "decisions": decisions,
         "jobs": jobs,
         "failed": failed,
         "error": c.error,
         "bridgeScope": os.getenv("ENGRAM_BRIDGE_SCOPE", "global").strip(),
+        "lastGateway": activity[0] if activity else None,
+        "gatewayActivity": activity,
         "connected": len(os.getenv("ENGRAM_BRIDGE_TOKEN", "")) >= 24,
         "last": c.get("last"),
         "backend": c.config().get("embed_backend"),
@@ -177,7 +229,7 @@ def configure(request: Request, options: Options):
             c.configure(options)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return options
+    return c.options()
 
 @router.get("/global-options")
 @router.get("/global-options/")
@@ -191,22 +243,27 @@ def global_options(request: Request):
 @router.api_route("/global-options/", methods=["POST", "PUT"])
 def save_global_options(request: Request, options: Options):
     path = request.app.state.global_options_path
-    path.write_text(options.model_copy(update={"inherit_global": False}).model_dump_json(), "utf8")
+    atomic_write_text(path, options.model_copy(update={"inherit_global": False}).model_dump_json())
     return options
 
 @router.api_route("/global-options/reset", methods=["POST", "PUT"])
 @router.api_route("/global-options/reset/", methods=["POST", "PUT"])
 def reset_global_options(request: Request):
     options = Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
-    request.app.state.global_options_path.write_text(options.model_dump_json(), "utf8")
+    atomic_write_text(request.app.state.global_options_path, options.model_dump_json())
     return options
 
 @router.api_route("/global-options/follow", methods=["POST", "PUT"])
 @router.api_route("/global-options/follow/", methods=["POST", "PUT"])
 def follow_global_options(request: Request):
-    current = request.app.state.center.options().model_copy(update={"inherit_global": True})
-    request.app.state.center.put("options", current.model_dump_json())
-    return current
+    center = request.app.state.center
+    with center.lock:
+        current = center.options().model_copy(update={"inherit_global": True})
+        center.put("options", current.model_dump_json())
+        center._learning_epoch += 1
+        effective = center.options()
+        automation.schedule(center, effective.confirm, learning=effective.learn)
+        return effective
 
 
 @router.post("/add")
@@ -256,7 +313,7 @@ def bridge_scope(c, event: Event):
 
 
 @router.post("/gateway/{operation}")
-def gateway(request: Request, event: Event, operation: Literal["recall", "capture"]):
+def gateway(request: Request, event: Event, operation: Literal["recall", "capture", "evidence"]):
     if not event.key:
         raise HTTPException(403, "缺少网关 Key ID")
     return bridge(request, event.model_copy(update={"gateway": True}), operation)
@@ -264,7 +321,7 @@ def gateway(request: Request, event: Event, operation: Literal["recall", "captur
 
 @router.post("/bridge/{operation}")
 def bridge(
-    request: Request, event: Event, operation: Literal["recall", "capture", "search", "suggest"]
+    request: Request, event: Event, operation: Literal["recall", "capture", "evidence", "search", "suggest"]
 ):
     token = os.getenv("ENGRAM_BRIDGE_TOKEN", "")
     if len(token) < 24 or not hmac.compare_digest(
@@ -285,16 +342,20 @@ def bridge(
     c = state.center
     scope = bridge_scope(c, event)
     c.put("last", str(int(time.time())))
+    source = event.provenance(scope)
+
+    def track(result, hits=None):
+        if event.gateway:
+            c.track_gateway(operation, scope, result, source, hits)
+
+    if operation == "evidence":
+        return gateway_evidence.stage(c, event, scope)
     if operation == "capture":
-        capture_state = c.enqueue(
-                scope,
-                event.text,
-                digest(event.session) if event.session else "",
-                provenance=event.provenance(),
-            )
+        capture_state, source = gateway_evidence.capture(c, event, scope)
+        track(capture_state)
         state.search_bus.publish({
             "layer": "gateway", "operation": "capture", "mode": "capture",
-            "query": event.text, "scope": scope, "state": capture_state,
+            "query": "", "scope": scope, "state": capture_state,
             "hits": 0,
         })
         return {"state": capture_state}
@@ -305,13 +366,21 @@ def bridge(
             return {"state": c.propose(scope, event.text, event.text, "", origin="mcp")}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    if operation == "recall" and not c.options().recall:
+    if operation == "recall" and sensitive(event.text):
+        track("skipped")
         return {"items": [], "context": ""}
+    options = c.options()
+    use_context = event.gateway and gateway_evidence.enabled(options)
+    if operation == "recall" and not options.recall:
+        track("disabled")
+        return {"items": [], "context": "", "capture_context": use_context}
     result = c.search(event.text, scope, gateway=operation == "recall")
     if operation == "recall":
+        result["capture_context"] = use_context
+        track("hit" if result.get("items") else "miss", len(result["items"]))
         state.search_bus.publish({
             "layer": "gateway", "operation": "recall", "mode": "recall",
-            "query": event.text, "scope": scope,
+            "query": "", "scope": scope,
             "hits": len(result.get("items", [])),
         })
     return result
