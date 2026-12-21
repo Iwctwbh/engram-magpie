@@ -286,14 +286,18 @@ def bridge(
     scope = bridge_scope(c, event)
     c.put("last", str(int(time.time())))
     if operation == "capture":
-        return {
-            "state": c.enqueue(
+        capture_state = c.enqueue(
                 scope,
                 event.text,
                 digest(event.session) if event.session else "",
                 provenance=event.provenance(),
             )
-        }
+        state.search_bus.publish({
+            "layer": "gateway", "operation": "capture", "mode": "capture",
+            "query": event.text, "scope": scope, "state": capture_state,
+            "hits": 0,
+        })
+        return {"state": capture_state}
     if operation == "suggest":
         if len(event.text) > 500:
             raise HTTPException(400, "suggestion too long")
@@ -303,7 +307,14 @@ def bridge(
             raise HTTPException(400, str(exc)) from exc
     if operation == "recall" and not c.options().recall:
         return {"items": [], "context": ""}
-    return c.search(event.text, scope, gateway=operation == "recall")
+    result = c.search(event.text, scope, gateway=operation == "recall")
+    if operation == "recall":
+        state.search_bus.publish({
+            "layer": "gateway", "operation": "recall", "mode": "recall",
+            "query": event.text, "scope": scope,
+            "hits": len(result.get("items", [])),
+        })
+    return result
 
 
 class ImportBatch(BaseModel):
