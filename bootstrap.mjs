@@ -282,6 +282,19 @@ async function serviceStarted() {
   return true;
 }
 
+export function serviceExitMessage(code, signal) {
+  const reason = {
+    2: "请检查账本目录和启动参数",
+    65: "启动配置无效或缺少必要字段",
+    66: "启动所需的文件或目录不存在",
+    73: "磁盘剩余空间不足",
+    77: "访问被拒绝，请检查目录和端口权限",
+    98: "记忆服务的端口仍被占用，请检查同机服务",
+  }[code];
+  const detail = signal ? "信号 " + signal : "退出码 " + code;
+  return "Python 服务登记前退出 · " + detail + (reason ? " · " + reason : "");
+}
+
 async function initialize() {
   const prepare = process.argv[2] === "--prepare";
   if (!prepare && await serviceStarted()) return;
@@ -298,7 +311,7 @@ async function initialize() {
   let failure;
   child.once("error",error=>{ failure=["launch-failed","Python 启动失败 "+(error.code||"")]; });
   child.once("exit",(code,signal)=>{
-    failure=["service-failed","Python 服务登记前退出 · "+(signal ? "信号 "+signal : "退出码 "+code)];
+    failure=["service-failed",serviceExitMessage(code,signal)];
   });
   child.unref();
   const deadline = Date.now() + 300000;

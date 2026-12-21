@@ -9,6 +9,7 @@
     "creating-venv":"创建 Python 环境", "downloading-uv":"下载 uv", "preparing-python":"准备 Python",
     "installing-dependencies":"安装 Python 依赖", starting:"启动记忆服务",
     pairing:"正在与 Magpie 配对", paired:"配对完成，正在检查服务", ready:"记忆服务已就绪",
+    "waiting-for-port":"正在等待旧连接释放端口",
     "pairing-failed":"Magpie 配对失败", "service-failed":"记忆服务启动失败",
     "proxy-invalid":"代理地址无效", "uv-download-failed":"下载 uv 失败",
     "uv-hash-mismatch":"uv 文件校验失败", "uv-entry-missing":"uv 文件不完整",
@@ -78,6 +79,8 @@
           void connect();
         }
       }
+    } else if (stage === "waiting-for-port") {
+      display(label, "正在原端口重试，最多等待 75 秒。无需修改代理或重新配对。");
     } else if (stage === "paired") {
       const wait = Math.max(0, Math.floor((Date.now() - Date.parse(time)) / 1000)) || 0;
       display(label, wait < 60

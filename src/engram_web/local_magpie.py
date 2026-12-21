@@ -1,6 +1,7 @@
 """Register or run a loopback-only Web instance for this user's Magpie."""
 
 import argparse
+import errno
 import json
 import os
 import secrets
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,6 +29,57 @@ def publish(path, data):
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def startup_status(base, stage, port, message):
+    """Publish only fixed startup messages, never paths, CLI output or credentials."""
+    status = base / "bootstrap-status.json"
+    try:
+        try:
+            previous = json.loads(status.read_text("utf8"))
+        except (ValueError, OSError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        stamp = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        line = f"{stamp} [{stage}] {message}"
+        history = previous.get("log")
+        previous.update(
+            schema=1, stage=stage, port=port, time=stamp,
+            log=(history[-59:] if isinstance(history, list) else []) + [line],
+        )
+        publish(status, previous)
+        with (base / "bootstrap.log").open("a", encoding="utf8") as log:
+            log.write(line + "\n")
+    except OSError:
+        pass  # A diagnostics write must not prevent a healthy service from starting.
+
+
+def bind_loopback(sock, port, *, auto_dir=None):
+    """Allow POSIX restarts without sharing a port with a live listener."""
+    address = ("127.0.0.1", port)
+    if os.name == "posix":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # An older Linux release didn't set SO_REUSEADDR. Its closing connections
+    # may still reserve the paired port for about one minute during an upgrade.
+    deadline = time.monotonic() + 75
+    waiting = False
+    while True:
+        try:
+            sock.bind(address)
+            return
+        except OSError as exc:
+            if (exc.errno != errno.EADDRINUSE or not sys.platform.startswith("linux")
+                    or not port or auto_dir is None or time.monotonic() >= deadline):
+                raise
+            with socket.socket() as probe:
+                probe.settimeout(0.5)
+                if probe.connect_ex(address) != errno.ECONNREFUSED:
+                    raise  # Someone is listening. Never stop them or silently change ports.
+            if not waiting:
+                startup_status(auto_dir, "waiting-for-port", port, "旧连接尚未释放端口，正在原端口重试，最长 75 秒")
+                waiting = True
+            time.sleep(1)
 
 
 def capture(ledger, config=None):
@@ -123,7 +176,7 @@ def main():
 
 def serve(args, path, profile, config):
     with socket.socket() as sock:
-        sock.bind(("127.0.0.1", args.port))
+        bind_loopback(sock, args.port, auto_dir=path.parent if profile else None)
         port = sock.getsockname()[1]
         token = secrets.token_hex(32)
         os.environ["ENGRAM_BRIDGE_TOKEN"] = token

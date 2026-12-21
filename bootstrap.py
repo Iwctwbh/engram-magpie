@@ -1,5 +1,6 @@
 """Pair the Python runtime with this user’s local Magpie plugin."""
 
+import errno
 import json
 import os
 import secrets
@@ -14,10 +15,10 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE = ROOT if (ROOT / "src").is_dir() else ROOT.parents[1]
 sys.path.insert(0, str(PACKAGE / "src"))
 
-from engram.paths import byte_lock, machine_path
 from engram.machine_config import migrate, raw, set_memory_root
+from engram.paths import byte_lock, machine_path
 from engram_web.api.storage import default_ledger
-from engram_web.local_magpie import main, publish
+from engram_web.local_magpie import main, publish, startup_status
 
 
 def pair(root, data):
@@ -121,21 +122,10 @@ def bootstrap():
                 except (OSError, ValueError, subprocess.SubprocessError):
                     pass
                 time.sleep(1)
-            final_status = {"stage": "paired" if paired else "pairing-failed", "port": data["port"]}
-            # Keep the installer diagnostics and its log history. The page
-            # reads the progress asset, while this file remains useful to
-            # service/API clients after Python takes over.
-            status_path = base / "bootstrap-status.json"
-            try:
-                previous = json.loads(status_path.read_text("utf8"))
-            except (OSError, ValueError):
-                previous = {"schema": 1, "log": []}
-            if not isinstance(previous, dict):
-                previous = {"schema": 1, "log": []}
-            previous.update(final_status)
-            previous["schema"] = 1
-            previous.setdefault("log", [])
-            publish(status_path, previous)
+            startup_status(
+                base, "paired" if paired else "pairing-failed", data["port"],
+                "配对完成，正在启动本机服务" if paired else "未能确认 Magpie 配对，继续启动本机服务",
+            )
     except TimeoutError:
         return
     sys.argv[1:] = ["--auto"]
@@ -158,4 +148,17 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         main()
     else:
-        bootstrap()
+        try:
+            bootstrap()
+        except (json.JSONDecodeError, KeyError):
+            raise SystemExit(65) from None
+        except OSError as exc:
+            # Pass stable codes to the installer, not exception text that can
+            # contain private paths, plugin settings or command arguments.
+            code = {
+                errno.EADDRINUSE: 98, errno.EACCES: 77, errno.EPERM: 77,
+                errno.ENOENT: 66, errno.ENOTDIR: 66, errno.ENOSPC: 73,
+            }.get(exc.errno)
+            if code is None:
+                raise
+            raise SystemExit(code) from None
