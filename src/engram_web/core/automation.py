@@ -11,7 +11,7 @@ from engram.provenance import writer_context
 from . import adjudication
 
 WINDOW = 7 * 86400
-SOURCE_FIELDS = ("project", "workspace", "workspace_name", "device", "agent", "via_agent", "evidence_kind",
+SOURCE_FIELDS = ("project", "workspace", "workspace_name", "device", "agent", "via_agent", "evidence_kind", "routing",
                  "model", "response_model", "protocol", "reasoning_effort", "session_digest")
 
 

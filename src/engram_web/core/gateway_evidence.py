@@ -8,6 +8,7 @@ import json
 import secrets
 import time
 
+from . import routing
 from .center import digest, sensitive
 
 TTL = 1800
@@ -36,8 +37,11 @@ def purge(db, *, active):
                   AND coalesce(json_extract(body,'$.updated'),0)<?""", (time.time() - TTL,))
 
 
-def caller(event, scope):
-    return digest(event.key, event.session, scope, event.cwd, event.device, event.agent, event.model)
+def caller(event, scope, opt):
+    # AI may identify the project between a tool call and its result. A
+    # manual project remains a strict boundary throughout the tool turn.
+    identity = routing.turn_scope(scope, opt, event.provenance(scope))
+    return digest(event.key, event.session, identity, event.cwd, event.device, event.agent, event.model)
 
 
 def tools(notes, values):
@@ -54,13 +58,14 @@ def stage(center, event, scope):
     denied = {"state": "skipped"}
     if not event.gateway or not event.session or not event.call_ids:
         return denied
-    key = caller(event, scope)
     ids = [digest(value) for value in event.call_ids if value and len(value) <= 300]
     if not ids:
         return denied
     with center.lock, center.db() as db:
-        if not enabled(center.options()):
+        options = center.options()
+        if not enabled(options):
             return {"state": "disabled"}
+        key = caller(event, scope, options)
         purge(db, active=True)
         if event.evidence_action == "begin":
             if not clean(event.text, 4000):
@@ -105,12 +110,13 @@ def capture(center, event, scope):
     query = event.text
     session = digest(event.session) if event.session else ""
     with center.lock:
-        opt_in = event.gateway and enabled(center.options())
+        options = center.options()
+        opt_in = event.gateway and enabled(options)
         notes = []
         if event.turn:
             if not opt_in or not session:
                 return "skipped", {}
-            key = caller(event, scope)
+            key = caller(event, scope, options)
             with center.db() as db:
                 row = db.execute(
                     "SELECT body FROM gateway_meta WHERE stage='session' AND id=? AND session=?",
@@ -134,6 +140,8 @@ def capture(center, event, scope):
             reply = clean(event.reply, 2400)
             if reply:
                 evidence.append({"kind": "assistant_response", "locator": prefix, "note": reply})
+        if event.gateway:
+            source["_turn_scope"] = routing.turn_scope(scope, options, source)
         status = center.enqueue(scope, query, session, provenance=source, evidence=evidence)
         if event.turn and status != "full":
             with center.db() as db:

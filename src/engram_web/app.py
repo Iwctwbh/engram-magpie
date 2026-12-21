@@ -15,29 +15,29 @@ from . import __version__
 from .api import (
     assets,
     center,
-    magpie,
-    panel,
-    storage,
     deepdream,
     dream,
     dream_history,
     drill,
     events,
     ledger,
+    magpie,
     memory,
+    panel,
     retrieve,
     search,
     search_history,
     settings,
     state,
+    storage,
     stream,
 )
 from .core.center import Center
-from .core.spaces import Spaces
 from .core.deepdream_job import DeepDreamJob
 from .core.dream_job import DreamJob
 from .core.search_history import SearchBus
 from .core.snapshot import Snapshots
+from .core.spaces import Spaces
 from .core.watcher import LedgerWatcher
 
 STATIC_DIR = Path(__file__).with_name("static")
@@ -75,6 +75,7 @@ def _recover_stale_dream_runs(app: FastAPI) -> None:
 
 def _start(app):
     state = app.state
+    state.center.preserve_route_limits()
     state.snapshots.refresh()
     _recover_stale_dream_runs(app)
     state.watcher.start()

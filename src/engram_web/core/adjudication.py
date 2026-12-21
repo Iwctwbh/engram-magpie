@@ -138,7 +138,9 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
     if not revisit and (not items or any(body == text for _, _, body in items)):
         return None
     content = {
-        "observation": text, "quote": quote, "scope": scope, "context": context(provenance),
+        "observation": text, "quote": quote,
+        "scope": "devices/current" if scope.startswith("devices/") else scope,
+        "context": context(provenance),
         "recorded_at": created,
         "attributes": {k: fields[k] for k in ("type", "valid_from", "valid_until") if fields.get(k)},
         "statements": {i: {"text": body, **details.get(mid, {})}

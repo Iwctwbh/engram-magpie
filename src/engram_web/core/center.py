@@ -22,7 +22,7 @@ from engram.query.analysis import RetrievalConfig
 from engram.query.context import ContextPackager
 from engram.query.retrieval import RetrievalService
 
-from . import adjudication, automation, ledger_sync, magpie, observations
+from . import activity, adjudication, automation, ledger_sync, magpie, observations, routing
 
 
 class Route(BaseModel):
@@ -35,7 +35,8 @@ class Route(BaseModel):
 
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    routes: list[Route] = Field(default_factory=list, max_length=100)
+    # An upgrade can bring together 100 private and 100 inherited restrictions.
+    routes: list[Route] = Field(default_factory=list, max_length=200)
     reconcile: bool = False
     correct: bool = False
     sync_repo: str = Field(default="", max_length=160)
@@ -43,6 +44,7 @@ class Options(BaseModel):
     recall: bool = False
     digest: bool = False
     learn: bool = False
+    ai_routing: bool = True
     capture_context: bool = False
     buffer: bool = False
     confirm: bool = False
@@ -91,6 +93,7 @@ class Center:
         self.next_expiry = 0
         self._ready = False
         self._learning_epoch = 0
+        self._routes_loaded = False
 
     @contextmanager
     def db(self):
@@ -102,6 +105,7 @@ class Center:
                 CREATE TABLE IF NOT EXISTS settings(id TEXT PRIMARY KEY,value TEXT);
                 CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY,scope TEXT,text TEXT,
                     quote TEXT,state TEXT,created INTEGER,origin TEXT);
+                CREATE INDEX IF NOT EXISTS inbox_by_state_created ON inbox(state,created DESC);
                 CREATE TABLE IF NOT EXISTS sources(id TEXT,session TEXT,quote TEXT,PRIMARY KEY(id,session));
                 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,session TEXT,scope TEXT,
                     prompt TEXT,attempt INTEGER DEFAULT 0,due INTEGER);
@@ -124,8 +128,19 @@ class Center:
                     id TEXT PRIMARY KEY,due INTEGER,expires INTEGER,reason TEXT,attempt INTEGER DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS ai_log(
                     ts INTEGER,id TEXT,scope TEXT,action TEXT,reason TEXT,score REAL);
+                CREATE INDEX IF NOT EXISTS ai_log_by_id_action ON ai_log(id,action);
                 CREATE TABLE IF NOT EXISTS gateway_log(
                     ts INTEGER,operation TEXT,scope TEXT,result TEXT,hits INTEGER,source TEXT);
+                CREATE TABLE IF NOT EXISTS operation_log(
+                    ts INTEGER,kind TEXT,scope TEXT,action TEXT,reason TEXT,source TEXT,score REAL);
+                CREATE TABLE IF NOT EXISTS project_profiles(
+                    project TEXT PRIMARY KEY,summary TEXT,anchors TEXT,updated INTEGER);
+                CREATE TABLE IF NOT EXISTS project_aliases(
+                    alias TEXT PRIMARY KEY,project TEXT NOT NULL,updated INTEGER);
+                CREATE TABLE IF NOT EXISTS project_links(
+                    id TEXT PRIMARY KEY,workspace TEXT,device TEXT,project TEXT,
+                    mode TEXT,score REAL,updated INTEGER);
+                CREATE INDEX IF NOT EXISTS links_by_project ON project_links(project);
                 CREATE TABLE IF NOT EXISTS recent_turns(
                     id TEXT PRIMARY KEY, ts INTEGER, body TEXT);
                 CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY);
@@ -157,10 +172,13 @@ class Center:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
 
-    def track_gateway(self, operation, scope, result, provenance, hits=None):
+    def track_gateway(self, operation, scope, result, provenance, hits=None, *, searched=(), matched=()):
         """Diagnostics stay in this user's local DB. Never copy a query or key into the log."""
         context = {} if result in ("disabled", "skipped") else automation.source(provenance)
         context.pop("session_digest", None)
+        if searched and result not in ("disabled", "skipped"):
+            context["searched"] = list(searched)
+            context["matched"] = list(matched)
         with self.db() as db:
             db.execute(
                 "INSERT INTO gateway_log VALUES(?,?,?,?,?,?)",
@@ -176,10 +194,31 @@ class Center:
         path = getattr(self.state, "global_options_path", None)
         try:
             if path and path.exists():
-                return Options.model_validate_json(path.read_text("utf8")).model_copy(update={"inherit_global": True})
+                template = Options.model_validate_json(path.read_text("utf8"))
+                return template.model_copy(update={"inherit_global": True, "routes": local.routes})
         except (OSError, ValueError):
             pass
         return local
+
+    def preserve_route_limits(self):
+        """Keep pre-upgrade access limits for existing followers, never copy ordinary paths."""
+        path = self.state.global_options_path
+        if not path.is_file():
+            return
+        saved = self.get("options")
+        if not saved or '"ai_routing"' in saved:
+            return
+        local = Options.model_validate_json(saved)
+        if not local.inherit_global:
+            return
+        try:
+            template = Options.model_validate_json(path.read_text("utf8"))
+        except (OSError, ValueError):
+            return
+        limits = {r.project: r for r in template.routes if r.keys}
+        if limits:
+            local.routes = [*limits.values(), *(r for r in local.routes if r.project not in limits)]
+            self.put("options", local.model_dump_json())
 
     def config(self):
         from ..api.settings import read_config
@@ -228,12 +267,15 @@ class Center:
                 ):
                     self.put(name + "_since", str(time.time()))
             self.put("options", opt.model_dump_json())
-            if (before.learn, before.confirm, before.capture_context, before.magpie_model, before.model) != (
+            if (before.learn, before.confirm, before.capture_context, before.magpie_model, before.model,
+                    before.ai_routing, before.routes) != (
                 opt.learn,
                 opt.confirm,
                 opt.capture_context,
                 opt.magpie_model,
                 opt.model,
+                opt.ai_routing,
+                opt.routes,
             ):
                 self._learning_epoch += 1
             if not opt.semantic:
@@ -592,7 +634,8 @@ class Center:
         source = provenance or {}
         caller = [source.get(k) for k in ("gateway_key_id", "device", "workspace", "agent", "model")]
         tool_notes = [item["note"] for item in evidence or [] if item["kind"] == "tool_event"]
-        key = digest(scope, prompt, session)
+        turn_scope = source.get("_turn_scope", scope)
+        key = digest(turn_scope, prompt, session)
         if not history and (any(caller) or tool_notes):
             key = digest(key, caller, tool_notes)
         with self.lock:
@@ -621,7 +664,7 @@ class Center:
                         # No transcript reads. Only previously learned user turns
                         # of this same caller, workspace and project can help
                         # disambiguate a terse follow-up like "make that automatic".
-                        sid = digest(scope, session, meta.get("gateway_key_id"), meta.get("device"),
+                        sid = digest(turn_scope, session, meta.get("gateway_key_id"), meta.get("device"),
                                      meta.get("workspace"), meta.get("agent"))
                         now = int(time.time())
                         prior = db.execute(
@@ -677,38 +720,74 @@ class Center:
         prior = job_meta.pop("_prior", [])
         if job_meta.pop("_prior_until", 0) < time.time():
             prior = []
-        hint = adjudication.context(job_meta)
         # Old development builds stored auxiliary input inline. Do not send
         # it after an upgrade, even if that job was waiting in the queue.
         message = job["prompt"].partition("\n\n[Engram evidence]\n")[0]
+        scope = job["scope"]
+        plan = None
+        if not imported and job_meta.get("gateway_key_id"):
+            try:
+                scope = routing.queued_scope(self, opt, scope, job_meta)
+            except ValueError:
+                with self.db() as db:
+                    automation.log(db, job["id"], scope, "skip", "项目授权或手动规则已变化，未提交提取")
+                return
+            job_meta.pop("project", None)
+            if scope.startswith(routing.PROJECT):
+                job_meta["project"] = scope.removeprefix(routing.PROJECT)
+            plan = routing.prepare(self, opt, scope, job_meta, message, job_evidence)
+        hint = adjudication.context(job_meta)
         prompt = message
-        if hint or job["scope"] != "global" or prior or job_evidence:
+        if hint or scope != "global" or prior or job_evidence or plan:
             payload = {
-                "scope": job["scope"], "context": hint, "message": message,
+                "scope": scope, "context": hint, "message": message,
                 "previous_user_turns": prior if opt.confirm and not imported else [],
             }
             if job_evidence:
                 payload["turn_evidence"] = [
                     {"kind": e["kind"], "text": e["note"]} for e in job_evidence
                 ]
+            if plan:
+                payload["routing"] = plan
             prompt = json.dumps(payload, ensure_ascii=False)
         doc, _ = ai_client.chat(config, [
-            {"role": "system", "content": observations.PROMPT},
+            {"role": "system", "content": observations.PROMPT + (routing.PROMPT if plan else "")},
             {"role": "user", "content": prompt},
         ])
         if not isinstance(doc.get("facts"), list):
             raise TypeError("Invalid facts response")
-        if not doc["facts"] and opt.confirm and not imported:
+        project = ""
+        with self.lock:
+            if (epoch is not None and (epoch != self._learning_epoch or not self.exists(job["id"]))) or not opt.learn or self.options() != opt:
+                return
+            if plan:
+                project = routing.assign(self, opt, plan, doc.get("route"), job_meta, message, job_evidence)
+                if project:
+                    job_meta["project"] = project
+                    if not plan["fixed"]:
+                        job_meta["routing"] = "ai"
+        if not doc["facts"] and not imported:
             with self.db() as db:
-                automation.log(db, job["id"], job["scope"], "skip", "本轮没有需要长期保留的信息")
+                automation.log(db, job["id"], routing.PROJECT + project if project else scope,
+                               "skip", "本轮没有需要长期保留的信息")
+        input_scope = scope
         for item in doc["facts"][:3]:
             try:
+                if not isinstance(item, dict):
+                    raise TypeError("Invalid observation")
+                via_tool = isinstance(item.get("quote"), str) and item["quote"] not in message
+                scope = routing.destination(opt, input_scope, job_meta, plan, project,
+                                            item.get("layer"), tool=via_tool)
+                if not scope:
+                    with self.db() as db:
+                        automation.log(db, job["id"], job["scope"], "skip", "缺少可信设备或项目来源")
+                    continue
                 text, quote, fields = observations.parse(
-                    item, job["scope"], message, evidence=job_evidence
+                    item, scope, message, evidence=job_evidence
                 )
                 citations = support(item, quote, message, job_evidence, fields)
-            except (ValueError, OverflowError):
-                if opt.confirm and not imported:
+            except (ValueError, OverflowError, TypeError):
+                if not imported:
                     with self.db() as db:
                         automation.log(db, job["id"], job["scope"], "skip", "提取结果格式或原文引证无效")
                 continue
@@ -723,7 +802,7 @@ class Center:
                     decision = {"relation": item["decision"], "auto": False}
                 else:
                     decision = adjudication.classify(
-                        self, config, opt, job["scope"], text, quote, fields, provenance=job_meta
+                        self, config, opt, scope, text, quote, fields, provenance=job_meta
                     )
                     if decision and decision.get("auto") and quote not in message:
                         decision["auto"] = False
@@ -734,8 +813,8 @@ class Center:
                     or not self.exists(job["id"])
                 ):
                     return
-                self.propose(
-                    job["scope"],
+                state = self.propose(
+                    scope,
                     text,
                     quote,
                     ("history:" + job["session"])
@@ -747,6 +826,9 @@ class Center:
                     provenance=fact_meta if fact_meta and not imported else None,
                     evidence=citations if not imported else None,
                 )
+                if state == "pending" and not opt.confirm and not imported:
+                    with self.db() as db:
+                        automation.log(db, job["id"], scope, "pending", "已提取，等待手动审核")
 
     def sync_now(self, *, automatic=False):
         if not self.sync_lock.acquire(blocking=False):
@@ -776,8 +858,11 @@ class Center:
                 result = ledger_sync.sync(self.state.ledger_dir, opt.sync_repo)
             if result["pulled"]:
                 self.state.snapshots.refresh()
+                self._routes_loaded = False
             self.put("sync_status", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
             self.put("sync_time", str(int(time.time())))
+            with self.db() as db:
+                activity.record(db, "sync", "success", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
             return result
         except Exception as exc:
             reason = (
@@ -786,6 +871,8 @@ class Center:
                 else "同步失败，请检查权限、网络和账本完整性"
             )
             self.put("sync_status", reason)
+            with self.db() as db:
+                activity.record(db, "sync", "failed", "同步失败，请在存储与同步中查看详情")
             raise ValueError(reason) from exc
         finally:
             self.sync_lock.release()
@@ -851,7 +938,7 @@ class Center:
             self.next_expiry = time.monotonic() + 60
             self.expire_due(now)
         with self.db() as db:
-            pending = db.execute("SELECT id FROM inbox WHERE state='queued'").fetchall()
+            pending = db.execute("SELECT id,scope FROM inbox WHERE state='queued'").fetchall()
             if pending:
                 with self.state.snapshots.lease() as snap:
                     for row in pending:
@@ -863,6 +950,7 @@ class Center:
                                 (row[0],),
                             )
                             db.execute("DELETE FROM sources WHERE id=?", (row[0],))
+                            activity.record(db, "ai", "accepted", "排队中的记忆已写入", row["scope"])
         # Keep old calendar schedules until a frequency is explicitly selected.
         audit_hour = opt.hour if opt.audit_hour is None else opt.audit_hour
         for name, enabled, hours, calendar_due in (
@@ -895,6 +983,8 @@ class Center:
                     break
                 job = self.state.deepdream_job if name == "audit" else self.state.dream_job
                 job.start(backend=self.config().get("embed_backend"))
+                with self.db() as db:
+                    activity.record(db, "task", "start", "定时启动 " + ("DeepDream" if name == "audit" else "Dream"))
                 if hours:
                     self.put(name + "_since", str(time.time()))
                 self.put(name, now.strftime("%Y-%m-%d %H:%M") if hours else str(now.date()))
@@ -926,6 +1016,9 @@ class Center:
                         "UPDATE jobs SET attempt=attempt+1,due=? WHERE id=?",
                         (int(time.time()) + 30 * (job["attempt"] + 1), job["id"]),
                     )
+                    exhausted = job["attempt"] >= 2
+                    activity.record(db, "ai", "failed" if exhausted else "retry",
+                                   "提取失败，已重试两次" if exhausted else "提取失败，稍后自动重试", job["scope"])
                 raise
             # Never acknowledge a response after the user paused learning,
             # even when they already resumed it before the model returned.
@@ -1000,7 +1093,7 @@ class Center:
         finally:
             self.vector_lock.release()
 
-    def search(self, query, scope=None, *, gateway=False):
+    def search(self, query, scope=None, *, gateway=False, scopes=None):
         opt = self.options()
         if sensitive(query) or not query.strip():
             return {"items": [], "context": ""}
@@ -1008,7 +1101,8 @@ class Center:
             service = RetrievalService(
                 snap.conn, config=RetrievalConfig(strategy="trigram-or", validity_mode="at")
             )
-            filters = {"statuses": ("active",), "scopes": [scope] if scope else None}
+            selected = scopes or ([scope] if scope else None)
+            filters = {"statuses": ("active",), "scopes": selected}
             hook = None
             if opt.semantic:
 
@@ -1019,13 +1113,14 @@ class Center:
             allowed = service.allowed_ids(**filters)
             # Keep the operating cost of lexical recall proportional to the hit set.
             items = list(trace["fused"])
-            if gateway and opt.digest:
+            if gateway and opt.digest and selected:
                 pinned = []
+                marks = ",".join("?" for _ in selected)
                 for mid, payload in snap.conn.execute(
                     "SELECT memory_id,payload_json FROM memory_nodes "
-                    "WHERE status='active' AND level IN ('core','locked') AND scope=? "
+                    f"WHERE status='active' AND level IN ('core','locked') AND scope IN ({marks}) "
                     "ORDER BY level='locked' DESC,sequence DESC",
-                    (scope,),
+                    selected,
                 ):
                     if mid in allowed:
                         item = json.loads(payload)
@@ -1049,7 +1144,16 @@ class Center:
                 allowed_ids=set(rows),
             )
             ids = [r["memory_id"] for r in packed["items"] if r["memory_id"] in rows]
+            matched = []
+            if scopes and ids:
+                marks = ",".join("?" for _ in ids)
+                matched = [r[0] for r in snap.conn.execute(
+                    f"SELECT DISTINCT scope FROM memory_nodes WHERE memory_id IN ({marks}) ORDER BY scope", ids
+                )]
         with self.db() as db:
             db.execute("INSERT INTO activity VALUES(?,?)", (int(time.time()), int(bool(ids))))
             db.execute("DELETE FROM activity WHERE ts<?", (time.time() - 90 * 86400,))
-        return {"items": ids, "context": packed["markdown"] if ids else ""}
+        result = {"items": ids, "context": packed["markdown"] if ids else ""}
+        if scopes and gateway:
+            result["matched"] = matched
+        return result

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from engram.paths import atomic_write_text
 
-from ..core import automation, gateway_evidence, projects
+from ..core import activity, automation, gateway_evidence, projects, routing
 from ..core.center import Options, digest, sensitive
 from ._deps import same_origin
 
@@ -93,9 +93,14 @@ def overview(
     scope: str = "",
     sort: Literal["recent", "importance", "confidence", "recall", "alphabetical"] = "recent",
     offset: int = Query(0, ge=0),
+    include_logs: bool = True,
+    group_projects: bool = False,
 ):
     state = request.app.state
     c = state.center
+    options = c.options()
+    if group_projects:
+        routing.restore(c)
     since = int(time.time()) - int(days) * 86400
     inbox_order = {
         "recent": "created DESC,id",
@@ -112,25 +117,28 @@ def overview(
         "alphabetical": "lower(text),memory_id",
     }[sort]
     with c.db() as db:
+        groups = routing.grouped_scopes(db, options) if group_projects else {}
+        selected = json.dumps(routing.members(scope, groups))
         searches, hits = db.execute(
             "SELECT count(*),coalesce(sum(hit),0) FROM activity WHERE ts>=?", (since,)
         ).fetchone()
         waiting = db.execute("SELECT count(*) FROM inbox WHERE state='pending'").fetchone()[0]
         automatic = db.execute("SELECT count(*) FROM ai_tasks").fetchone()[0]
+        queued = db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone()[0]
         decisions = [dict(r) for r in db.execute(
             "SELECT ts,scope,action,reason,score FROM ai_log ORDER BY rowid DESC LIMIT 20"
-        )]
-        activity = [
+        )] if include_logs else []
+        gateway_activity = [
             {**dict(r), "source": json.loads(r["source"])}
             for r in db.execute(
                 "SELECT ts AS time,operation,scope,result,hits,source FROM gateway_log ORDER BY rowid DESC LIMIT 20"
             )
-        ]
+        ] if include_logs else []
         jobs, failed = db.execute(
             "SELECT count(*),coalesce(sum(attempt>=3),0) FROM jobs"
         ).fetchone()
         scopes = {r[0] for r in db.execute("SELECT DISTINCT scope FROM inbox")}
-        inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic")
+        inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic", "processing")
         if inbox_view:
             rows = db.execute(
                 """SELECT id,text,scope,state AS status,quote,origin,
@@ -140,11 +148,12 @@ def overview(
                 (SELECT reason FROM ai_tasks WHERE id=inbox.id) AS reason,
                 (SELECT expires FROM ai_tasks WHERE id=inbox.id) AS expires,
                 (SELECT count(*) FROM sources WHERE sources.id=inbox.id) AS confirmations
-                FROM inbox WHERE (state=? OR (?='automatic' AND state IN ('assessing','observing')))
+                FROM inbox WHERE (state=? OR (?='automatic' AND state IN ('assessing','observing'))
+                  OR (?='processing' AND state IN ('assessing','observing','queued')))
                 AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
-                AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
+                AND instr(lower(text),lower(?)) AND (?='' OR scope IN (SELECT value FROM json_each(?)))
                 ORDER BY """ + inbox_order + """ LIMIT 31 OFFSET ?""",
-                ("pending" if status == "conflict" else status, status, status, q, scope, scope, offset),
+                ("pending" if status == "conflict" else status, status, status, status, q, scope, selected, offset),
             ).fetchall()
             rows = [dict(r) for r in rows]
             for row in rows:
@@ -165,9 +174,9 @@ def overview(
                 json_extract(payload_json,'$.gateway_context') AS gatewayContext,
                 recall_count,adopted FROM memory_nodes
                 WHERE (status=? OR (?='archive' AND status IN ('expired','superseded','retracted')))
-                AND instr(lower(text),lower(?)) AND (?='' OR scope=?)
+                AND instr(lower(text),lower(?)) AND (?='' OR scope IN (SELECT value FROM json_each(?)))
                 ORDER BY """ + memory_order + """ LIMIT 31 OFFSET ?""",
-                (status, status, q, scope, scope, offset),
+                (status, status, q, scope, selected, offset),
             )
             rows = [dict(zip((col[0] for col in cursor.description), r)) for r in cursor]
             for row in rows:
@@ -187,14 +196,17 @@ def overview(
             IN ('expired','retracted','superseded','forgotten')))""",
             (since,),
         ).fetchone()[0]
+    for row in rows:
+        if row["scope"] in groups:
+            row["projectScope"] = groups[row["scope"]]
     return {
         "syncTarget": c.sync_target(),
         "space": getattr(state, "user_name", ""),
         "syncSource": c.sync_source(),
         "syncTime": c.get("sync_time"),
         "syncStatus": c.get("sync_status"),
-        "options": c.options(),
-        "scopes": sorted(scopes),
+        "options": options,
+        "scopes": sorted({groups.get(s, s) for s in scopes}),
         "rows": [dict(r) for r in rows[:30]],
         "more": len(rows) > 30,
         "created": created,
@@ -204,19 +216,63 @@ def overview(
         "hits": hits,
         "waiting": waiting,
         "automatic": automatic,
+        "queued": queued,
         "decisions": decisions,
         "jobs": jobs,
         "failed": failed,
         "error": c.error,
         "bridgeScope": os.getenv("ENGRAM_BRIDGE_SCOPE", "global").strip(),
-        "lastGateway": activity[0] if activity else None,
-        "gatewayActivity": activity,
+        "lastGateway": gateway_activity[0] if gateway_activity else None,
+        "gatewayActivity": gateway_activity,
         "connected": len(os.getenv("ENGRAM_BRIDGE_TOKEN", "")) >= 24,
         "last": c.get("last"),
         "backend": c.config().get("embed_backend"),
         "dream": c.get("dream"),
         "audit": c.get("audit"),
     }
+
+
+@router.get("/logs")
+def logs(request: Request):
+    """Bounded, account-local activity. Keep chat text and raw evidence out of diagnostics."""
+    c = request.app.state.center
+    return {"events": activity.timeline(c)}
+
+
+class ProjectBinding(BaseModel):
+    workspace_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    previous: str = Field(min_length=1, max_length=100)
+    project: str = Field(max_length=100)
+
+
+class ProjectSplit(BaseModel):
+    alias: str = Field(min_length=1, max_length=100)
+    previous: str = Field(min_length=1, max_length=100)
+
+
+@router.get("/projects")
+def project_directory(request: Request):
+    return routing.directory(request.app.state.center)
+
+
+@router.post("/projects/bind")
+def project_binding(request: Request, change: ProjectBinding):
+    c = request.app.state.center
+    try:
+        routing.reassign(c, change.workspace_id, change.project, change.previous)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return routing.directory(c)
+
+
+@router.post("/projects/separate")
+def separate_project(request: Request, change: ProjectSplit):
+    c = request.app.state.center
+    try:
+        routing.separate(c, change.alias, change.previous)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return routing.directory(c)
 
 
 @router.post("/options")
@@ -237,14 +293,15 @@ def global_options(request: Request):
     path = request.app.state.global_options_path
     if not path.exists():
         return Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
-    return Options.model_validate_json(path.read_text("utf8"))
+    return Options.model_validate_json(path.read_text("utf8")).model_copy(update={"routes": []})
 
 @router.api_route("/global-options", methods=["POST", "PUT"])
 @router.api_route("/global-options/", methods=["POST", "PUT"])
 def save_global_options(request: Request, options: Options):
     path = request.app.state.global_options_path
-    atomic_write_text(path, options.model_copy(update={"inherit_global": False}).model_dump_json())
-    return options
+    template = options.model_copy(update={"inherit_global": False, "routes": []})
+    atomic_write_text(path, template.model_dump_json())
+    return template
 
 @router.api_route("/global-options/reset", methods=["POST", "PUT"])
 @router.api_route("/global-options/reset/", methods=["POST", "PUT"])
@@ -291,8 +348,14 @@ def review(request: Request, mid: str, action: Literal["accept", "reject", "rest
 
 
 @router.post("/search")
-def search(request: Request, event: Event, scope: str = ""):
-    return request.app.state.center.search(event.text, scope or None)
+def search(request: Request, event: Event, scope: str = "", group_projects: bool = False):
+    c = request.app.state.center
+    selected = None
+    if group_projects and scope.startswith(routing.PROJECT):
+        routing.restore(c)
+        with c.db() as db:
+            selected = routing.members(scope, routing.grouped_scopes(db, c.options()))
+    return c.search(event.text, scope or None, scopes=selected)
 
 
 def bridge_scope(c, event: Event):
@@ -300,14 +363,20 @@ def bridge_scope(c, event: Event):
     if not scope:
         raise HTTPException(403, "missing bridge scope")
     try:
-        return projects.resolve(
-            c.options().routes,
+        options = c.options()
+        selected = projects.resolve(
+            options.routes,
             key=event.key,
             cwd=event.cwd,
             project=event.project,
             remote=event.remote,
             default=scope,
         )
+        if event.gateway and selected == "global" and scope == "global":
+            project = routing.lookup(c, options, event.provenance())
+            if project:
+                return routing.PROJECT + project
+        return selected
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -344,9 +413,9 @@ def bridge(
     c.put("last", str(int(time.time())))
     source = event.provenance(scope)
 
-    def track(result, hits=None):
+    def track(result, hits=None, **details):
         if event.gateway:
-            c.track_gateway(operation, scope, result, source, hits)
+            c.track_gateway(operation, scope, result, source, hits, **details)
 
     if operation == "evidence":
         return gateway_evidence.stage(c, event, scope)
@@ -374,10 +443,13 @@ def bridge(
     if operation == "recall" and not options.recall:
         track("disabled")
         return {"items": [], "context": "", "capture_context": use_context}
-    result = c.search(event.text, scope, gateway=operation == "recall")
+    scopes = (routing.layers(c, options, scope, source)
+              if operation == "recall" and event.gateway else [scope])
+    result = c.search(event.text, scope, gateway=operation == "recall", scopes=scopes)
     if operation == "recall":
         result["capture_context"] = use_context
-        track("hit" if result.get("items") else "miss", len(result["items"]))
+        track("hit" if result.get("items") else "miss", len(result["items"]),
+              searched=scopes, matched=result.pop("matched", []))
         state.search_bus.publish({
             "layer": "gateway", "operation": "recall", "mode": "recall",
             "query": "", "scope": scope,
