@@ -7,7 +7,8 @@ import {fileURLToPath} from "node:url";
 import {existsSync,readFileSync,writeFileSync,mkdirSync,renameSync,unlinkSync} from "node:fs";
 import {createInterface} from "node:readline";
 import {inflateRawSync} from "node:zlib";
-import {report} from "./diagnostics.mjs";
+import {report, reportReady} from "./diagnostics.mjs";
+import {panelReady, pluginVersion, registeredService} from "./service.mjs";
 
 const script=fileURLToPath(import.meta.url);
 const root=dirname(script);
@@ -22,7 +23,7 @@ const envDir=join(runtime,version);
 const interpreter=join(envDir,win?"Scripts/python.exe":"bin/python");
 const ready=join(envDir,".ready");
 const proxies=["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"];
-const backendEnv={...process.env};
+const backendEnv={...process.env, ENGRAM_PLUGIN_VERSION:pluginVersion};
 delete backendEnv.ENGRAM_SETUP_OPTIONS;
 
 export function setupEnvironment(input, original) {
@@ -217,7 +218,9 @@ async function acquireUV(){
   return target;
 }
 
-async function install(){
+// The environment is not the end of initialization. Keep ownership through
+// pairing and Uvicorn startup, even if Magpie reloads the hook in between.
+async function withSetupLock(work){
   const mutex=join(runtime,version+".lock");
   try{writeFileSync(mutex,String(process.pid),{flag:"wx",mode:0o600})}
   catch(e){
@@ -226,9 +229,13 @@ async function install(){
     if(!Number.isSafeInteger(owner)||owner<=0)return false;
     try{process.kill(owner,0);return false}catch(err){if(err.code!=="ESRCH")return false}
     unlinkSync(mutex);
-    return install();
+    return withSetupLock(work);
   }
-  try{
+  try { return await work(); }
+  finally { unlinkSync(mutex); }
+}
+
+async function install(){
     let input;
     try { input=JSON.parse(process.env.ENGRAM_SETUP_OPTIONS||"{}"); } catch {throw Error("proxy-invalid");}
     proxyMode=["manual","off","inherit"].includes(input?.proxyMode) ? input.proxyMode : "inherit";
@@ -255,7 +262,6 @@ async function install(){
     status("installing-dependencies","使用 uv 安装锁定依赖，限时 300 秒");
     if(!await run("uv pip",uv,["pip","install","--python",interpreter,...deps]))throw Error("dependency-install-failed");
     writeFileSync(ready,version,{mode:0o600});
-  }finally{unlinkSync(mutex)}
 }
 
 const errors={
@@ -268,20 +274,51 @@ const errors={
   "dependency-install-failed":"依赖安装失败，请查看上方 uv pip 输出",
   "proxy-invalid":"代理配置无效，请填写不含账号密码的 HTTP 或 HTTPS 代理地址",
 };
+async function serviceStarted() {
+  const local = registeredService();
+  if (local?.version !== pluginVersion || !await panelReady(local)) return false;
+  // A host reload during pairing may outlive the original hook monitor.
+  reportReady(local.port);
+  return true;
+}
+
+async function initialize() {
+  const prepare = process.argv[2] === "--prepare";
+  if (!prepare && await serviceStarted()) return;
+  await install();
+  if (prepare) {
+    status("starting","Python 环境准备完成");
+    return;
+  }
+  if (await serviceStarted()) return;
+  status("starting","正在启动 Python 记忆服务");
+  const child=spawn(interpreter,["-I","-B",join(root,"bootstrap.py")],{
+    cwd:root,windowsHide:true,stdio:"ignore",detached:true,env:backendEnv
+  });
+  let failure;
+  child.once("error",error=>{ failure=["launch-failed","Python 启动失败 "+(error.code||"")]; });
+  child.once("exit",(code,signal)=>{
+    failure=["service-failed","Python 服务登记前退出 · "+(signal ? "信号 "+signal : "退出码 "+code)];
+  });
+  child.unref();
+  const deadline = Date.now() + 300000;
+  while (Date.now() < deadline) {
+    if (await serviceStarted()) return;
+    if (failure) {
+      status(...failure);
+      process.exitCode=1;
+      return;
+    }
+    await new Promise(resolve=>setTimeout(resolve,500));
+  }
+  status("bootstrap-timeout","Python 服务 5 分钟内未就绪，请检查端口和账本目录");
+  process.exitCode=1;
+}
+
 async function main(){
   try{
     mkdirSync(runtime,{recursive:true,mode:0o700});
-    if(await install()===false)return;
-    if(process.argv[2]==="--prepare"){
-      status("starting","Python 环境准备完成");
-      return;
-    }
-    status("starting","正在启动 Python 记忆服务");
-    const child=spawn(interpreter,["-I","-B",join(root,"bootstrap.py")],{
-      cwd:root,windowsHide:true,stdio:"ignore",detached:true,env:backendEnv
-    });
-    child.on("error",error=>status("launch-failed","Python 启动失败 "+(error.code||"")));
-    child.unref();
+    await withSetupLock(initialize);
   }catch(error){
     if(Object.hasOwn(errors,error.message))status(error.message,errors[error.message]);
     else status("bootstrap-failed","初始化失败 "+(error.code||error.name));

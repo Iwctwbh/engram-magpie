@@ -49,10 +49,11 @@
       return;
     }
     if (snapshot.source === "placeholder" && elapsed >= 20) {
-      display("未收到后台日志", "20 秒内没有收到后台启动记录。当前页面已加载，但 Magpie 没有启动 Engram 宿主。请确认插件已启用，或点击“重试启动”。", "error");
+      display("未收到后台日志", "20 秒内没有收到后台启动记录。请确认网关已启用 Engram，或点击“重新检查”。", "error");
       return;
     }
     const {stage, time, heartbeat, proxyMode, proxyConfigured} = snapshot;
+    if (typeof snapshot.version === "string") $("version").textContent = snapshot.version;
     if (stage !== "ready") remoteShown = false;
     const stamp = Date.parse(heartbeat || time);
     const age = Math.floor((Date.now() - stamp) / 1000);
@@ -77,6 +78,11 @@
           void connect();
         }
       }
+    } else if (stage === "paired") {
+      const wait = Math.max(0, Math.floor((Date.now() - Date.parse(time)) / 1000)) || 0;
+      display(label, wait < 60
+        ? "正在检查网关本机的记忆中心，确认可用后会自动打开。已等待 " + wait + " 秒。"
+        : "配对已超过 1 分钟，仍未确认本机服务可用。后台会继续检查，请查看启动日志。", wait < 60 ? "" : "error");
     } else if (Date.now() - Date.parse(time) > 300000) {
       display(label, "此阶段已持续超过 5 分钟，请检查下方日志及网络连接。", "error");
     } else {
@@ -277,7 +283,8 @@
     setBusy(true);
     $("notice").textContent = "";
     try {
-      if (!configured) {
+      if (!configured || !saveProxy) {
+        configured = false;
         await connect();
         if (!configured) return;
         setBusy(true);
@@ -312,7 +319,7 @@
       started = Date.now();
       $("notice").textContent = saveProxy
         ? "已保存代理设置，后台会自动重试初始化。"
-        : "已清除页面错误状态，后台会自动重试初始化。";
+        : "已重新读取插件设置，正在检查服务状态。";
       note($("notice").textContent);
       poll();
     } catch {
@@ -343,7 +350,7 @@
     } finally { area.remove(); }
   }
   $("copy").onclick = async () => {
-    const text = ["Engram 0.9.9", $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
+    const text = [("Engram " + $("version").textContent).trim(), $("stage").textContent, $("status").textContent, $("updated").textContent, $("network").textContent, ...history].join("\n");
     try {
       await copyText(text);
       $("notice").textContent = "已复制诊断信息。";

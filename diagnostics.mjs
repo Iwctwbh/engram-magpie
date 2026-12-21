@@ -4,6 +4,7 @@ import {appendFileSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSyn
 import {homedir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
+import {pluginVersion} from "./service.mjs";
 
 const home = homedir();
 const base = join(home, ".config", "engram");
@@ -48,13 +49,14 @@ export function snapshot() {
 export function pageSnapshot(data = snapshot()) {
   const {stage, time, proxyConfigured, proxyMode, port, log} = data;
   const view = {
+    version: pluginVersion,
     stage: /^[a-z-]{1,48}$/.test(stage) ? stage : "waiting-for-bootstrap",
     time: Number.isFinite(Date.parse(time)) ? new Date(time).toISOString() : undefined,
     heartbeat: new Date().toISOString(),
     proxyConfigured: typeof proxyConfigured === "boolean" ? proxyConfigured : undefined,
     proxyMode: ["manual","inherit","off"].includes(proxyMode) ? proxyMode : undefined,
     port: Number.isInteger(port) ? port : undefined,
-    source: data.source === "backend" ? "backend" : "backend",
+    source: "backend",
     log: log.slice(-60).map(clean),
   };
   const json = JSON.stringify(view).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
@@ -72,11 +74,18 @@ export function refresh(data) {
   }
 }
 
+let heartbeat;
 export function report(stage, message = "", metadata = {}) {
+  // Only a reporting host or installer should publish progress. Importing
+  // helpers in a test or command must not copy local logs into the checkout.
+  if (!heartbeat) {
+    heartbeat = setInterval(() => refresh(snapshot()), 10000);
+    heartbeat.unref?.();
+  }
   const time = new Date().toISOString();
   const line = clean(time + " [" + stage + "] " + message);
   const old = snapshot();
-  const data = {schema: 1, source: "backend", stage, time, pid: process.pid,
+  const data = {schema: 1, source: "backend", stage, time, pid: process.pid, version: pluginVersion,
     proxyMode: metadata.proxyMode ?? old.proxyMode,
     proxyConfigured: metadata.proxyConfigured ?? old.proxyConfigured,
     port: metadata.port, log: [...old.log.slice(-59), line]};
@@ -92,7 +101,8 @@ export function report(stage, message = "", metadata = {}) {
   refresh(data);
 }
 
-// Long downloads and dependency installs can be quiet for several minutes.
-// Keep the page heartbeat alive without changing the stage or log history.
-const heartbeat = setInterval(() => refresh(snapshot()), 10000);
-heartbeat.unref?.();
+export function reportReady(port) {
+  const status = snapshot();
+  if (status.stage === "ready" && status.port === port && status.version === pluginVersion) return;
+  report("ready", "本机记忆中心响应正常", {port});
+}

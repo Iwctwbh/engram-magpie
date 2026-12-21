@@ -4,14 +4,12 @@ import { spawn } from "node:child_process";
 import { readFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
-import {report} from "./diagnostics.mjs";
+import {report, reportReady, snapshot} from "./diagnostics.mjs";
+import {panelReady, pluginVersion, registeredService} from "./service.mjs";
 
 const dir = join(homedir(), ".config", "engram");
 const setup=fileURLToPath(new URL("./bootstrap.mjs",import.meta.url));
 const entry=fileURLToPath(new URL("./bootstrap.py",import.meta.url));
-const manifestPath=fileURLToPath(new URL("./package.json",import.meta.url));
-let pluginVersion="";
-try { pluginVersion=JSON.parse(readFileSync(manifestPath,"utf8")).version || ""; } catch {}
 const bundled = existsSync(fileURLToPath(new URL("./src/engram_web/app.py",import.meta.url)));
 const repository = existsSync(fileURLToPath(new URL("../../src/engram_web/app.py",import.meta.url)));
 const packaged = existsSync(setup) && (bundled || (repository && !!process.versions.bun &&
@@ -49,29 +47,21 @@ async function read(name) {
   }
 }
 
-async function running() {
-  const local = await read("magpie-local.json");
-  if (!Number.isInteger(local?.pid) || local.pid < 1 ||
-      typeof local.token !== "string" || local.token.length < 24) return;
-  // A plugin update must not keep talking to an older Python service. Older
-  // services have no version marker, so they are intentionally restarted too.
-  if (pluginVersion && local.version !== pluginVersion) {
-    try { process.kill(local.pid, "SIGTERM"); } catch {}
-    for (let i = 0; i < 20; i++) {
-      try { process.kill(local.pid, 0); } catch { break; }
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    return;
-  }
-  try {
-    process.kill(local.pid, 0);
-    return local;
-  } catch {
-    return;
-  }
+async function running(auto) {
+  const local = registeredService();
+  if (!local) return;
+  if (!packaged || local.version === pluginVersion) return local;
+  // Never signal a stale PID just because the registration survived an
+  // upgrade or container restart. Only retire the paired, live old panel.
+  if (local.pid <= 1 || local.pid === process.pid || !auto?.profile ||
+      local.profile !== auto.profile || local.port !== auto.port || !await panelReady(local)) return;
+  try { process.kill(local.pid, "SIGTERM"); } catch { return; }
+  for (let i = 0; i < 20 && registeredService()?.pid === local.pid; i++)
+    await new Promise(resolve => setTimeout(resolve, 100));
 }
 
 let starting;
+let installer;
 let retryAfter = 0;
 let announcedReady = "";
 let repairing;
@@ -91,9 +81,8 @@ async function repairPair(auto){
   await repairing;
 }
 async function start(auto) {
-  if (Date.now() < retryAfter || (!packaged && (typeof auto.python !== "string" || !isAbsolute(auto.python)))) return;
+  if (installer || Date.now() < retryAfter || (!packaged && (typeof auto.python !== "string" || !isAbsolute(auto.python)))) return;
   retryAfter = Date.now() + 6000;
-  hookStatus("starting-bootstrap","读取插件代理设置");
   try {
     if (packaged) await mkdir(dir,{recursive:true,mode:0o700});
     const setupOptions=pluginOptions();
@@ -106,6 +95,12 @@ async function start(auto) {
     }) : launch(auto, ["--auto"], {
       cwd: dir, windowsHide: true, detached: true, stdio: "ignore",
     });
+    if (packaged) {
+      installer = child;
+      const release = () => { if (installer === child) installer = undefined; };
+      child.once("exit", release);
+      child.once("error", release);
+    }
     let failed = false;
     let local;
     child.once("error", (error) => { failed = true; hookStatus("bootstrap-spawn-failed",String(error?.message||error)); });
@@ -119,7 +114,7 @@ async function start(auto) {
         return local;
       }
     }
-    if (!local && !failed) hookStatus("waiting-for-service","bootstrap 已启动，正在准备 Python 环境");
+    if (!local && !failed && !packaged) hookStatus("waiting-for-service","正在等待 Python 服务登记");
   } catch {
     hookStatus("bootstrap-launch-failed","无法启动 bootstrap.mjs");
     return;
@@ -128,8 +123,7 @@ async function start(auto) {
 
 async function ensureLocal(ctx, query) {
   const auto = await read("magpie-auto.json");
-  void repairPair(auto).catch(() => {});
-  let local = await running();
+  let local = await running(auto);
   if (!local && (auto?.profile || packaged)) {
     if (auto?.profile && ctx?.state && !ctx.state.engram) {
       ctx.state.engram = query;
@@ -143,6 +137,8 @@ async function ensureLocal(ctx, query) {
       return;
     }
   }
+  if (local && auto?.profile && (local.profile !== auto.profile || local.port !== auto.port)) return;
+  if (local) void repairPair(auto).catch(() => {});
   if (local?.probe && local.probe !== query) return;
   return local;
 }
@@ -150,21 +146,35 @@ async function ensureLocal(ctx, query) {
 // Prewarm on plugin import. Also check on each request and successful reply.
 if (packaged || process.env.ENGRAM_SMOKE_CHILD) {
   hookStatus(packaged?"hook-loaded":"hook-not-packaged",packaged?"":"当前插件不是可自动初始化的发行包");
-  const monitor=async()=>{
-    const local=await ensureLocal().catch(() => undefined);
-    if(local) {
-      const marker=String(local.pid)+":"+String(local.port);
-      if(marker!==announcedReady) {
-        announcedReady=marker;
-        hookStatus("ready","记忆服务已登记",{port:local.port});
+  let checking = false;
+  const monitor = async () => {
+    if (checking) return;
+    checking = true;
+    try {
+      const local = await ensureLocal();
+      if (!local) { announcedReady = ""; return; }
+      const marker = local.pid + ":" + local.port;
+      const status = snapshot();
+      // A second host or a late pairing callback can overwrite "ready" even
+      // while this exact process is serving. Reconcile the published stage.
+      if (marker === announcedReady && status.stage === "ready" &&
+          status.port === local.port && status.version === pluginVersion) return;
+      if (!await panelReady(local)) {
+        if (status.stage !== "service-failed")
+          hookStatus("service-failed", "已登记进程，但本机记忆中心未响应，正在重新检查", {port: local.port});
+        return;
       }
-    }
+      announcedReady = marker;
+      reportReady(local.port);
+    } catch {
+      hookStatus("service-failed", "检查本机记忆服务失败，将自动重试");
+    } finally { checking = false; }
   };
   void monitor();
   // Keep retrying after bootstrap failures. The setup page can change the
   // proxy option after the first attempt, so a restart of Magpie should not
   // be required just to apply the new setting.
-  if (packaged) setInterval(() => monitor(), 5000);
+  if (packaged) setInterval(monitor, 5000).unref?.();
 }
 
 async function connection(ctx, query) {
