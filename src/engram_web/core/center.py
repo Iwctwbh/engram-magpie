@@ -740,6 +740,8 @@ class Center:
         with self.lock:
             opt = self.options()
             epoch = self._learning_epoch
+        if opt.confirm:
+            self._auto_resolve_gateway_pending()
         now = datetime.now(UTC).astimezone()
         if time.monotonic() >= self.next_expiry:
             self.next_expiry = time.monotonic() + 60
