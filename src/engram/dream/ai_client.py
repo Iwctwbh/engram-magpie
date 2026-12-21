@@ -90,7 +90,13 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def configured(data):
-    if data.get("ai_connection"):
+    if data.get("ai_connection") == "magpie":
+        from engram_web.core import magpie
+        model = data.get("ai_selected_model", "")
+        connection = magpie.connection(model)
+        connection_id = "magpie"
+        model_version = data.get("ai_model_version") or model
+    elif data.get("ai_connection"):
         connection = resolve_connection(data, data["ai_connection"])
         model = data.get("ai_selected_model", "")
         connection_id = data.get("ai_connection")

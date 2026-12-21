@@ -19,24 +19,32 @@ def gateway():
     return f"http://127.0.0.1:{parsed.port}/v1"
 
 
-def models():
+def models(kind="chat"):
     try:
         opener = build_opener(ProxyHandler({}), NoRedirect)
         with opener.open(gateway() + "/models", timeout=4) as response:
             rows = json.loads(response.read(2_000_000))["data"]
-        return sorted(
-            {
+        rows = [row for row in rows if isinstance(row, dict)]
+        if kind == "embedding":
+            return sorted({row["id"] for row in rows
+                if isinstance(row.get("id"), str)
+                and 0 < len(row["id"]) <= 240
+                and (row.get("kind") == "embedding"
+                     or any(c in row["id"].lower() for c in ("embedding", "embed")))})
+        return sorted({
                 row["id"]
                 for row in rows
-                if isinstance(row, dict)
-                and isinstance(row.get("id"), str)
+                if isinstance(row.get("id"), str)
                 and 0 < len(row["id"]) <= 240
                 and row.get("kind") in (None, "", "chat", "text", "llm")
                 and not any(c in row["id"].lower() for c in ("embedding", "rerank"))
-            }
-        )
+            })
     except (OSError, KeyError, ValueError, TypeError) as exc:
         raise ValueError("无法读取本机 Magpie 模型，请检查网关地址和访问权限") from exc
+
+
+def embedding_models():
+    return models("embedding")
 
 
 def connection(model):

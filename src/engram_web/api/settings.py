@@ -105,7 +105,7 @@ def save_settings(body: Values, request: Request, response: Response):
     same_origin(request)
     updates = {k: (getattr(body, k) or None) for k in
                ("memory_root", "python", "machine_id", "embed_backend", "device")}
-    if body.embed_backend not in (None, "", "qwen3-gguf", "agent", "api"):
+    if body.embed_backend not in (None, "", "qwen3-gguf", "agent", "api", "magpie"):
         raise HTTPException(422, "不支持的向量后端")
     for key in ("memory_root", "python"):
         value = updates[key]
@@ -136,10 +136,15 @@ def save_settings(body: Values, request: Request, response: Response):
                     raise HTTPException(422, '密钥引用已停用，请手动配置 API Key')
                 merged.append(p)
             for selected in (body.embedding_connection, body.ai_connection):
-                if selected and selected not in seen: raise HTTPException(422, '所选连接已删除，请重新选择')
-            if body.embed_backend == 'api':
-                chosen = next((p for p in merged if p['id'] == body.embedding_connection), None)
-                if not chosen or not chosen['base_url'] or not body.embedding_model:
+                if selected and selected != 'magpie' and selected not in seen: raise HTTPException(422, '所选连接已删除，请重新选择')
+            if body.embed_backend in ('api', 'magpie'):
+                if body.embed_backend == 'magpie':
+                    if body.embedding_connection != 'magpie' or not body.embedding_model:
+                        raise HTTPException(422, 'Magpie 向量需要选择网关模型')
+                    chosen = None
+                else:
+                    chosen = next((p for p in merged if p['id'] == body.embedding_connection), None)
+                if body.embed_backend == 'api' and (not chosen or not chosen['base_url'] or not body.embedding_model):
                     raise HTTPException(422, 'API 向量需要选择连接并填写向量模型')
             data['connections'] = merged
             for k in ('embedding_connection', 'embedding_model', 'embedding_revision', 'ai_connection', 'ai_selected_model'):

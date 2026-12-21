@@ -247,7 +247,7 @@ def query_provider(backend: str | None):
     indexes honestly answer "offline Dream only" instead of failing a
     digest check against a hardcoded instrument the index never used.
     """
-    if backend_name(backend) == "api":
+    if backend_name(backend) in ("api", "magpie"):
         return ApiBackend()
     if backend_name(backend) == "qwen3-gguf":
         return Qwen3Backend()
@@ -268,7 +268,11 @@ class ApiBackend:
 
     def __init__(self, data=None):
         data = config() if data is None else data
-        self.connection = resolve_connection(data, data.get('embedding_connection'))
+        if data.get('embedding_connection') == 'magpie':
+            from engram_web.core import magpie
+            self.connection = magpie.connection(data.get('embedding_model') or '')
+        else:
+            self.connection = resolve_connection(data, data.get('embedding_connection'))
         self.model = data.get('embedding_model') or ''
         self.url = self.connection.get('base_url', '').rstrip('/')
         if not self.model or not valid_url(self.url):

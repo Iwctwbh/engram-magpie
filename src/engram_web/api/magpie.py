@@ -29,8 +29,9 @@ def manage(request, change):
     error = ""
     try:
         choices = magpie.models()
+        embedding_choices = magpie.embedding_models()
     except ValueError as exc:
-        choices, error = [], str(exc)
+        choices, embedding_choices, error = [], [], str(exc)
     with c.lock:
         opt = c.options()
         if change:
@@ -70,6 +71,7 @@ def manage(request, change):
         return {
             "model": opt.magpie_model,
             "models": choices,
+            "embedding_models": embedding_choices,
             "error": error,
             "jobs": jobs,
             "waiting": waiting,
