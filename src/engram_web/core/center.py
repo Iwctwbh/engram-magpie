@@ -302,6 +302,8 @@ class Center:
                     db.execute("DELETE FROM jobs")
             effective = self.options()
             automation.schedule(self, effective.confirm, learning=effective.learn)
+            if (before.magpie_model, before.model) != (effective.magpie_model, effective.model):
+                reclassification.pause_if_changed(self)
 
     def propose(
         self,

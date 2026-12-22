@@ -8,11 +8,12 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from ..core import cloud
+from ..core.spaces import PANEL_SPACE, panel_home
 
 CORS = {
     "Access-Control-Allow-Origin": "null",
@@ -72,7 +73,11 @@ async def session(request: Request):
     seen[mac] = now + 125
     state.panel_seen = seen
     value = f"{now + 86400}.{secrets.token_hex(16)}"
-    return JSONResponse({"token": value + "." + sign(key, "session:" + value)}, headers=CORS)
+    requested = request.query_params.get("space")
+    if requested and not state.spaces.get(requested):
+        return JSONResponse({"detail": "所选账本已不可用，请重新打开 Engram"}, status_code=409, headers=CORS)
+    home = await run_in_threadpool(panel_home, state, requested)
+    return JSONResponse({"token": value + "." + sign(key, "session:" + value), **home}, headers=CORS)
 
 
 admin_router = APIRouter()
@@ -92,19 +97,22 @@ def switch_space(request: Request, space: str):
     state = request.app.state
     if space and not state.spaces.get(space):
         return denied()
+    state.center.put(PANEL_SPACE, space)
     challenge = f"{int(time.time())}.{secrets.token_hex(16)}"
     return {"proof": challenge + "." + sign(state.manager_key, challenge)}
 
 
 @admin_router.post("/api/spaces/open")
-def open_space(request: Request, name: str):
+def open_space(request: Request, name: str = "", key_name: str | None = Body(None, embed=True)):
     if not getattr(request.state, "panel_authenticated", False):
         return denied()
+    # Older clients sent a query parameter. Keep names out of new request URLs.
+    name = (key_name if key_name is not None else name).strip()
     try:
-        uid = request.app.state.spaces.open_name(name.strip())
+        uid = request.app.state.spaces.open_name(name)
     except (OSError, ValueError):
         return denied()
-    return {"id": uid, "label": name.strip()}
+    return {"id": uid, "label": name}
 
 
 async def dispatch(request, call_next):

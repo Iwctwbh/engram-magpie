@@ -12,10 +12,11 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from engram.connections import public_connection, valid_url
-from engram.machine_config import hydrate, save
+from engram.connections import public_connection, resolve_connection, valid_url
+from engram.machine_config import hydrate, raw, save
 from engram.provenance import config_lock, machine_slug
 
+from ..core import magpie, reclassification
 from ._deps import same_origin
 
 router = APIRouter(prefix="/api/settings")
@@ -35,9 +36,14 @@ class Connection(BaseModel):
     proxy_mode: Literal["auto", "direct", "environment"] = "auto"
 
 
-class Values(BaseModel):
+class ClassificationBinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: str
+    classification_connection: str | None = Field(default=None, min_length=1, max_length=200)
+    classification_model: str | None = Field(default=None, min_length=1, max_length=240)
+
+
+class Values(ClassificationBinding):
     device: str | None = None
     memory_root: str | None = None
     python: str | None = None
@@ -76,7 +82,8 @@ def view(request):
     data, revision = read_config(request.app.state.config_path)
     ai = data.get("ai") or {}
     return {"revision": revision, "values": {k: data.get(k) for k in
-            ("memory_root", "python", "machine_id", "embed_backend", "device", "embedding_connection", "embedding_model", "embedding_revision", "ai_connection", "ai_selected_model")},
+            ("memory_root", "python", "machine_id", "embed_backend", "device", "embedding_connection", "embedding_model", "embedding_revision", "ai_connection", "ai_selected_model",
+             "classification_connection", "classification_model")},
             "connections": [public_connection(p) for p in data.get("connections", [])],
             "ai": {"base_url": ai.get("base_url", ""), "model": ai.get("model", ""),
                    "has_api_key": bool(ai.get("api_key"))},
@@ -98,6 +105,60 @@ def get_settings(request: Request, response: Response):
     response.headers["Cache-Control"] = "no-store"
     with LOCK:
         return view(request)
+
+
+def _classification_binding(data, body):
+    keys = {"classification_connection", "classification_model"}
+    if not keys.issubset(body.model_fields_set):
+        if keys & body.model_fields_set or not isinstance(body, Values):
+            raise HTTPException(422, "请同时指定归类连接和模型")
+        # Older settings clients don't know about the binding. Keep it intact.
+        connection = data.get("classification_connection")
+        model = data.get("classification_model")
+    else:
+        connection = body.classification_connection
+        model = body.classification_model
+    if connection is None and model is None:
+        for key in keys:
+            data.pop(key, None)
+        return
+    if not connection or not model or not model.strip() or not model.isprintable():
+        raise HTTPException(422, "请选择归类连接并填写模型 ID")
+    model = model.strip()
+    try:
+        if connection == "magpie":
+            # Saving other settings must also work while the gateway is offline.
+            previous = data.get("classification_connection"), data.get("classification_model")
+            if previous != (connection, model) and model not in magpie.models():
+                raise ValueError("所选网关归类模型不可用，请刷新模型列表")
+        elif not valid_url(resolve_connection(data, connection).get("base_url", "")):
+            raise ValueError("归类模型的独立连接地址无效")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    data.update(classification_connection=connection, classification_model=model)
+
+
+@router.post("/classification")
+def save_classification(body: ClassificationBinding, request: Request):
+    """The inline picker never resubmits credentials or writes extraction settings."""
+    same_origin(request)
+    path = request.app.state.config_path
+    with LOCK, config_lock(path):
+        data, revision = read_config(path)
+        if revision != body.revision:
+            raise HTTPException(409, "配置已在其他窗口修改，请重新选择归类模型")
+        _classification_binding(data, body)
+        # read_config synthesizes a connection for legacy configs. Preserve the
+        # actual file format, including the legacy AI selection and credentials.
+        original = hydrate(path, raw(path))
+        for key in ("classification_connection", "classification_model"):
+            if key in data:
+                original[key] = data[key]
+            else:
+                original.pop(key, None)
+        save(path, original)
+    reclassification.pause_if_changed(request.app.state.center)
+    return {"saved": True}
 
 
 @router.put("")
@@ -149,6 +210,7 @@ def save_settings(body: Values, request: Request, response: Response):
             data['connections'] = merged
             for k in ('embedding_connection', 'embedding_model', 'embedding_revision', 'ai_connection', 'ai_selected_model'):
                 data[k] = getattr(body, k)
+        _classification_binding(data, body)
         data.pop("agent", None)
         data.pop("model", None)
         data.update(updates)
@@ -164,7 +226,9 @@ def save_settings(body: Values, request: Request, response: Response):
             data.pop("ai", None)
         save(request.app.state.config_path, data)
         response.headers["Cache-Control"] = "no-store"
-        return view(request)
+        result = view(request)
+    reclassification.pause_if_changed(request.app.state.center)
+    return result
 
 
 @router.post("/open-folder")

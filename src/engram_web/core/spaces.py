@@ -10,6 +10,49 @@ from pathlib import Path
 from engram.machine_config import space_config
 from engram.paths import atomic_write_text
 
+PANEL_SPACE = "panel_space"
+
+
+def _has_events(state):
+    with state.snapshots.lease() as snap:
+        return bool(snap.event_count)
+
+
+def needs_setup(state):
+    """A legacy 'first' flag describes the local folder, not all gateway users."""
+    return bool(getattr(state, "first_run", False) and not state.spaces.choices()
+                and not state.spaces.owner and not _has_events(state)
+                and state.center.get(PANEL_SPACE) is None and not state.center.get("options")
+                and not state.center.get("cloud_repo"))
+
+
+def panel_home(state, requested=None):
+    """Resolve the admin view before any user data is fetched. Never route hook traffic here."""
+    spaces = state.spaces
+    choice = requested if requested is not None else state.center.get(PANEL_SPACE)
+    if choice is not None:
+        # An explicit empty id means local. Never substitute another user for a stale id.
+        uid = choice if choice and spaces.get(choice) else ""
+    else:
+        uid = ""
+        users = spaces.choices()
+        if users and not spaces.owner and not _has_events(state):
+            # Upgrades have no saved selection. Ignore incidental empty spaces
+            # created by the gateway when there is exactly one populated ledger.
+            ids = [user["id"] for user in users]
+            if len(ids) > 1:
+                ids = [key for key in ids if _has_events(spaces.get(key).state)]
+            if len(ids) == 1:
+                uid = ids[0]
+                # An old installation may gain another user after this first visit.
+                # Never overwrite a concurrent explicit selection.
+                with state.center.db() as db:
+                    db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (PANEL_SPACE, uid))
+    first = needs_setup(state)
+    if not first and getattr(state, "first_run", False) and hasattr(state, "finish_setup"):
+        state.finish_setup(local=False)
+    return {"space": uid, "first": first}
+
 
 def authorize(key: str) -> None:
     # Only trusted Magpie hook metadata supplies this ID. Never use a key as a path.
@@ -140,11 +183,11 @@ class Spaces:
         This creates only the local runtime directory. The identity and its
         sync branch already belong to Magpie and are never registered here.
         """
-        identity(name)
+        uid = identity(name)
         if name == self.owner:
-            return identity(name)
+            return ""  # An explicitly bound owner is served by the primary app.
         self._open(name)
-        return identity(name)
+        return uid
 
     def choices(self):
         with self.lock:

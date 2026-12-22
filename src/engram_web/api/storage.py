@@ -15,6 +15,7 @@ from engram.paths import outbox_root
 
 from ..core import cloud, ledger_sync
 from ..core.folder_picker import choose_directory, export_directory
+from ..core.spaces import PANEL_SPACE, needs_setup
 from ._deps import same_origin
 
 router = APIRouter(prefix="/api/storage", dependencies=[Depends(same_origin)])
@@ -115,7 +116,7 @@ def info(request: Request, refresh: bool = False):
         "eventCount": event_count,
         "ledgerFingerprint": snap.fingerprint,
         "managed": hasattr(state, "switch_ledger"),
-        "first": getattr(state, "first_run", False),
+        "first": needs_setup(state),
         "authorized": cloud.secret_path().is_file(),
         "source": c.sync_source(),
         "magpie": cloud.magpie_status() if not c.fixed_repo() else {"repo": "", "error": ""},
@@ -194,6 +195,8 @@ def update(request: Request, cmd: Command):
         if a == "finish":
             if hasattr(s, "finish_setup"):
                 s.finish_setup()
+                if getattr(request.state, "panel_authenticated", False):
+                    c.put(PANEL_SPACE, "")
             return {"message": "已使用当前目录"}
         if not c.sync_lock.acquire(blocking=False):
             raise ValueError("正在同步，请稍后重试")
@@ -267,7 +270,7 @@ def update(request: Request, cmd: Command):
                     if (
                         any(ledger.glob("*.jsonl"))
                         or (outbox_root(ledger) / "center.sqlite3").exists()
-                        and not getattr(s, "first_run", False)
+                        and not getattr(s, "local_pending", getattr(s, "first_run", False))
                     ):
                         ledger = (
                             ledger.parent.parent

@@ -1,6 +1,5 @@
 """Shared model connections configured manually in the local config."""
 import ipaddress
-import json
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler
 

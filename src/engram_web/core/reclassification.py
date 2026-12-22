@@ -67,6 +67,31 @@ def _target(config):
     return digest(*(config.get(k) for k in ("magpie_internal", "base_url", "connection_id", "model")))
 
 
+def model_choice(center, opt):
+    """Resolve only this user's binding. An invalid override must never fall through to extraction."""
+    data = center.config()
+    connection = data.get("classification_connection")
+    model = data.get("classification_model")
+    follow = connection is None and model is None
+    if follow:
+        config = center.extraction_config(opt)
+    else:
+        if not connection or not model:
+            raise ValueError("请重新选择归类模型")
+        config = ai_client.configured({
+            "connections": data.get("connections", []),
+            "ai_connection": connection,
+            "ai_selected_model": model,
+        })
+        config.setdefault("timeout", 60)
+    if config.get("magpie_internal") or (follow and opt.magpie_model):
+        label = "Magpie 网关"
+    else:
+        label = next((c["name"] for c in data.get("connections", [])
+                      if c["id"] == config.get("connection_id") and c.get("name")), "独立连接")
+    return config, label, follow
+
+
 def _eligible(source, level, origin, extended):
     return level != "locked" and (extended or (
         level == "normal" and source == "ai_judgment" and origin not in ("manual", "history", "mcp")
@@ -95,12 +120,13 @@ def status(center, extended=False):
               FROM memory_nodes n WHERE scope='global' AND status='active' GROUP BY 1,2,3""").fetchall()
     available = sum(n for source, level, origin, n in rows if _eligible(source, level, origin, extended))
     try:
-        selected = center.extraction_config(center.options())
+        selected, provider, follow = model_choice(center, center.options())
     except (OSError, ValueError):
-        selected = {}
+        selected, provider, follow = {}, "", False
     return {**{k: v for k, v in run.items() if k not in ("target", "token")},
             "counts": counts, "available": available, "global": sum(row[-1] for row in rows),
-            "batch": BATCH, "selectedModel": selected.get("model", ""), "expected": _target(selected)}
+            "batch": BATCH, "selectedModel": selected.get("model", ""), "provider": provider,
+            "followExtraction": follow, "expected": _target(selected) if selected else ""}
 
 
 def control(center, action, *, confirmed=False, extended=False, expected=""):
@@ -109,12 +135,12 @@ def control(center, action, *, confirmed=False, extended=False, expected=""):
             run = _read(db)
         if action in ("start", "resume"):
             if not confirmed:
-                raise ValueError("请确认将当前账本的历史记忆和证据摘录发送给提取模型")
+                raise ValueError("请确认将当前账本的历史记忆和证据摘录发送给归类模型")
             if not routing.standard():
                 raise ValueError("已固定自定义网关范围，不能自动调整全局记忆")
-            config = center.extraction_config(center.options())
-            if expected and expected != _target(config):
-                raise ValueError("提取模型已变更，请刷新后重新确认")
+            config, _, _ = model_choice(center, center.options())
+            if expected != _target(config):
+                raise ValueError("归类模型或连接已变更，请刷新后重新确认")
             if action == "start":
                 if run["state"] in ("running", "paused"):
                     raise ValueError("已有归类任务，请继续或结束该任务")
@@ -310,12 +336,29 @@ def _write(center, run, prepared, results, answers, opt):
 
 def _checked_config(center, opt, run):
     try:
-        config = center.extraction_config(opt)
+        config, _, _ = model_choice(center, opt)
     except (OSError, ValueError) as exc:
         raise ChangedTarget from exc
     if _target(config) != run["target"] or not routing.standard():
         raise ChangedTarget
     return config
+
+
+def pause_if_changed(center):
+    """Invalidate outstanding work as soon as the configured destination changes."""
+    if not center.path.exists():
+        return
+    with center.lock, center.db() as db:
+        run = _read(db)
+        if run["state"] != "running":
+            return
+        try:
+            _checked_config(center, center.options(), run)
+        except ChangedTarget:
+            reason = "归类模型或连接已变更，请确认后继续"
+            run.update(state="paused", token=uuid4().hex, error=reason)
+            _save(db, run)
+            activity.record(db, "classify", "pause", reason)
 
 
 def tick(center, opt, epoch):
@@ -342,6 +385,7 @@ def tick(center, opt, epoch):
             with center.lock, center.db() as db:
                 if _read(db) != run or center.options() != opt or center._learning_epoch != epoch:
                     return
+                config = _checked_config(center, opt, run)
             data = [{"index": i, **r["data"]} for i, r in enumerate(prepared)]
             response, _ = ai_client.chat(config, [
                 {"role": "system", "content": PROMPT},

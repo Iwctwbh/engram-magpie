@@ -185,21 +185,27 @@ def serve(args, path, profile, config):
             app.state.magpie_panel_key = paired.get("panelKey", "")
             app.state.manager_key = paired.get("managerKey", "")
             app.state.first_run = paired.get("first", False)
+            # Completing gateway onboarding does not select a local restore folder.
+            app.state.local_pending = paired.get("local_pending", app.state.first_run)
+            setup_lock = threading.RLock()
 
-            def finish_setup():
-                paired["first"] = False
-                publish(path.parent / "magpie-auto.json", paired)
-                app.state.first_run = False
+            def finish_setup(*, local=True):
+                with setup_lock:
+                    pending = not local and app.state.local_pending
+                    publish(path.parent / "magpie-auto.json", dict(paired, first=False, local_pending=pending))
+                    app.state.first_run = False
+                    app.state.local_pending = pending
 
             def switch_ledger(target):
-                if getattr(app.state, "next_ledger", None):
-                    raise ValueError("正在切换目录")
                 from engram.machine_config import set_memory_root
-                set_memory_root(config, target)
-                paired["ledger"] = str(target)
-                paired["profile"] = secrets.token_hex(16)
-                finish_setup()
-                app.state.next_ledger = target
+                with setup_lock:
+                    if getattr(app.state, "next_ledger", None):
+                        raise ValueError("正在切换目录")
+                    set_memory_root(config, target)
+                    paired["ledger"] = str(target)
+                    paired["profile"] = secrets.token_hex(16)
+                    finish_setup()
+                    app.state.next_ledger = target
                 threading.Timer(0.5, lambda: setattr(server, "should_exit", True)).start()
 
             app.state.finish_setup = finish_setup
