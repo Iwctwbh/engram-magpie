@@ -1205,34 +1205,15 @@ class Center:
                 def hook(q, k, allowed):
                     return self.vectors(snap.conn, q, k, allowed)
 
+            subject = recall.address_subject(query) if plan else ""
             query = recall.search_query(query, plan)
             trace = service.retrieve(query, limit=12, vector_hook=hook, **filters)
             allowed = service.allowed_ids(**filters)
-            # Keep the operating cost of lexical recall proportional to the hit set.
-            items = recall.focus(list(trace["fused"]), plan, snap.conn, allowed)
+            items = recall.focus(list(trace["fused"]), plan, snap, allowed, subject)
             ranked_ids = {r["memory_id"] for r in items}
-            pinned = []
             if gateway and opt.digest and selected:
-                for mid, payload in snap.conn.execute(
-                    "SELECT memory_id,payload_json FROM memory_nodes "
-                    "WHERE status='active' AND level IN ('core','locked') "
-                    "ORDER BY level='locked' DESC,sequence DESC"
-                ):
-                    if mid in allowed:
-                        item = json.loads(payload)
-                        if not sensitive(item["text"]):
-                            pinned.append(item)
-                            if len(pinned) == 3:
-                                break
-                keys = {r["memory_id"] for r in pinned}
-                items = pinned + [r for r in items if r["memory_id"] not in keys]
-                if plan and plan.topic and (plan.intro or plan.via != "workspace"):
-                    # Reserve room for the requested project before unrelated
-                    # core summaries consume the budget. Locked cards remain mandatory.
-                    items.sort(key=lambda row: (
-                        not plan.belongs(row.get("scope") or ""),
-                        plan.intro and row.get("scope") not in plan.prefixes,
-                    ))
+                focused = bool(subject or (plan and plan.topic and (plan.intro or plan.via != "workspace")))
+                items = recall.with_digest(items, snap, allowed, query, focused=focused)
             rows = {
                 r["memory_id"]
                 for r in items

@@ -1,10 +1,10 @@
 """Resolve a question's read scope without changing the caller's write scope."""
 
-import json
 import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from ipaddress import ip_address
 
 from . import routing
 
@@ -15,7 +15,7 @@ _BACKGROUND = re.compile(
     r'^(?:Generate the session title from this JSON array of human messages:\s*\[\s*\{\s*"(?:seq|text)"\s*:'
     r'|Update the session title from this JSON object:\s*\{\s*"(?:currentTitle|messages)"\s*:'
     r'|You are performing a CONTEXT CHECKPOINT COMPACTION\.\s+'
-    r'Create a handoff summary for another LLM that will resume the task\.)', re.I
+    r'Create a handoff summary for another LLM that will resume the task\.)', re.IGNORECASE
 )
 
 
@@ -44,7 +44,7 @@ _ANSWER = r"直接(?:回答|回到|回复|告诉|回|说|给)(?:我)?(?:上个�
 _REPEAT = re.compile(
     rf"(?:请|麻烦)?你?(?:{_NO_TOOLS}(?:{_ANSWER}|你知道还是不知道)?|{_ANSWER}(?:{_NO_TOOLS})?)"
     r"|(?:please )?(?:(?:just )?answer(?: me)?(?: directly)?|(?:don't|do not|no need to) "
-    r"(?:search|look it up|use tools|check local files)(?: just answer(?: me)?)?)", re.I
+    r"(?:search|look it up|use tools|check local files)(?: just answer(?: me)?)?)", re.IGNORECASE
 )
 
 
@@ -57,6 +57,17 @@ _INTRO = re.compile(
     r"是什么|什么是|什么项目|是干什么|是做什么|介绍|概述|做什么的|什么用途|知道.*吗|你知道还是不知道|"
     r"\b(?:what(?:'s| is)|describe|overview|tell me about|what does)\b", re.IGNORECASE
 )
+_COMPARE = re.compile(r"(?:那(?:么)?|还有|(?:what about|how about|and)\s+)\s*(.+?)\s*(?:呢)?[?？。!！]*", re.IGNORECASE)
+_DETAIL = re.compile(
+    r"地址|域名|端口|网址|部署|路径|版本|技术栈|分支|工单|"
+    r"(?<![a-z0-9_])(?:ip(?:v[46])?|url|hostname|port|version|branch|deployment)(?![a-z0-9_])", re.IGNORECASE
+)
+
+
+def _introduction(text):
+    return bool(_INTRO.search(text) and not _DETAIL.search(text))
+
+
 _CURRENT = re.compile(r"(?:这个|该|本|当前|此)(?:项目|仓库)|\b(?:this|current) (?:project|repo)\b", re.IGNORECASE)
 _WORD = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*")
 _GENERIC = {"crm", "erp", "api", "sql", "http", "ssh", "web", "app", "sdk", "ui", "ide"}
@@ -129,10 +140,22 @@ def _directory(center, opt):
     return names, aliases, blocked
 
 
-def is_topic_question(center, opt, text, current):
-    if not (_INTRO.search(text) or "?" in text or "？" in text):
+def _bare_comparison(comparison, matches, names, aliases):
+    """Only inherit intent if the whole subject names one known project."""
+    if not comparison or len(matches) != 1 or "" in matches:
         return False
-    return bool(_matches(text, *_directory(center, opt)) - {current, ""})
+    tag = routing._tag(comparison[1])
+    return any(routing._tag(name) == tag and aliases.get(name, name) in matches for name in names)
+
+
+def is_topic_question(center, opt, text, current):
+    question = _INTRO.search(text) or "?" in text or "？" in text or address_subject(text)
+    comparison = _COMPARE.fullmatch(text.strip()) if len(text) <= 180 else None
+    if not (question or comparison):
+        return False
+    names, aliases, blocked = _directory(center, opt)
+    matches = _matches(text, names, aliases, blocked)
+    return bool(matches - {current, ""} and (question or _bare_comparison(comparison, matches, names, aliases)))
 
 
 def _topic(center, opt, scope, source, text, previous):
@@ -142,15 +165,23 @@ def _topic(center, opt, scope, source, text, previous):
     matches = _matches(text, names, aliases, blocked)
     repeat = len(text) <= 180 and _answer_only(text)
     follow = repeat or (len(text) <= 180 and _FOLLOW.search(text.lstrip()))
-    intro = bool(_INTRO.search(text))
+    intro = _introduction(text)
+    # A bare comparison can inherit the question type, never the old scope.
+    comparison = _COMPARE.fullmatch(text.strip()) if follow else None
+    compared = comparison[1].strip().casefold() if comparison else ""
+    if (compared and not matches and _WORD.fullmatch(compared) and routing._valid_tag(compared)
+            and compared not in {"this", "that", "deployment", "version", "branch"}):
+        follow = False  # A different unknown identifier is not the previous project.
+    switch = _bare_comparison(comparison, matches, names, aliases)
     via = "named"
     sid = source.get("session_digest")
-    if (not sid and not matches and follow and previous
+    if (not sid and (not matches or switch) and follow and previous
             and not sensitive(previous) and not is_background_prompt(previous)):
-        matches = _matches(previous, names, aliases, blocked)
-        via = "previous"
-        if repeat:
-            intro = bool(_INTRO.search(previous))
+        prior = _matches(previous, names, aliases, blocked)
+        if not matches:
+            matches, via = prior, "previous"
+        if (repeat or switch) and len(prior) == 1 and "" not in prior:
+            intro = _introduction(previous)
     if sid:
         sid = digest(sid, scope, *(source.get(k) for k in
                                  ("gateway_key_id", "device", "workspace", "agent")))
@@ -159,12 +190,13 @@ def _topic(center, opt, scope, source, text, previous):
         topics = center.topics
         if sid:
             last = topics.pop(sid, None)
-            if (not matches and follow and last and last[0] > now
+            if ((not matches or switch) and follow and last and last[0] > now
                     and last[1] in names and routing._tag(last[1]) not in blocked
                     and routing._tag(aliases.get(last[1], last[1])) not in blocked):
-                matches = {aliases.get(last[1], last[1])}
-                via = "session"
-                if repeat:
+                if not matches:
+                    matches = {aliases.get(last[1], last[1])}
+                    via = "session"
+                if repeat or switch:
                     intro = last[2]
         if len(matches) != 1 or "" in matches:
             return "", "", False
@@ -193,14 +225,15 @@ def plan(center, opt, scope, source, text, previous=""):
     scopes = routing.layers(center, opt, scope, source)
     roots = tuple(s for s in scopes if routing.project_part(s) and
                   not routing.project_part(s).startswith("projects/ws-"))
-    intro = intro or bool(_INTRO.search(text) and _CURRENT.search(text))
+    intro = intro or bool(_introduction(text) and _CURRENT.search(text))
     return Plan(scopes, roots, topic or current, via or ("workspace" if current else ""), intro)
 
 
 def search_query(query, plan):
     if not plan or not plan.topic:
         return query
-    if plan.via in ("previous", "session") and plan.intro and _answer_only(query):
+    if plan.intro and ((plan.via in ("previous", "session") and _answer_only(query))
+                       or (plan.via == "named" and not _introduction(query))):
         # Only a validated project name and the intent bit cross turns. The
         # previous raw user message must never go to the embeddings service.
         return f"{plan.topic} 是什么项目？"
@@ -214,48 +247,142 @@ def project_roots(project, aliases):
     return (routing.PROJECT + project, *sorted(routing.PROJECT + a for a, p in aliases.items() if p == project))
 
 
-def focus(items, plan, conn, allowed):
-    """For named projects, rank their evidence before loosely related global hits."""
-    if not plan or not plan.topic:
-        return items
-    if not plan.intro and plan.via == "workspace":
+def _card(node):
+    return {"memory_id": node["id"], **{k: node[k] for k in ("scope", "text", "type", "level", "status")}}
+
+
+# Only narrow unambiguous questions about one host. A general discussion
+# about networking, a pasted address or a comparison keeps normal retrieval.
+_ADDRESS = (r"(?:(?<![a-z0-9_])(?:ip(?:v[46])?(?:\s*(?:地址|address))?|url|hostname|address)(?![a-z0-9_])"
+            r"|访问地址|管理地址|内网地址|地址|网址|域名|主机名)")
+_HOST = r"([a-z][a-z0-9_.-]{1,62}|[一-鿿]{2,12}?)"
+_ASK_HOST = re.compile(
+    rf"(?:(?:请问|查询|告诉我|查一下)?\s*{_HOST}\s*(?:的)?\s*{_ADDRESS}"
+    rf"(?:\s*(?:是|为)?\s*(?:多少|什么|哪个|啥))?|"
+    rf"(?:what(?:'s| is)\s+)?(?:the\s+)?{_ADDRESS}\s+(?:of|for)\s+{_HOST})[?？。!！\s]*", re.IGNORECASE
+)
+_ENDPOINT = re.compile(
+    r"(?<![a-z0-9_.-])(?:(?:https?://)?(?:(?P<ip>\d{1,3}(?:\.\d{1,3}){3}|"
+    r"\[?(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}\]?)|(?:[a-z0-9-]+\.)+[a-z]{2,}))(?![a-z0-9_-]|\.\w)",
+    re.IGNORECASE,
+)
+_LINK = re.compile(
+    rf"{_ADDRESS}|内网|外网|公网|局域网|管理|访问|登录|后台|面板|本机|服务器|主机|使用|设置|可以|通过|配置|固定|的|是|为|在|"
+    r"""\b(?:the|is|at|uses|address|of|for|on|local|internal|external|host|server|web|ui)\b|[\s:：=><()\[\]'"-]""",
+    re.IGNORECASE,
+)
+_CLUE = re.compile(rf"{_ADDRESS}|\.\d{{1,3}}\b", re.IGNORECASE)
+
+
+def address_subject(text):
+    m = _ASK_HOST.fullmatch(text.strip()) if len(text) <= 140 else None
+    subject = (m[1] or m[2]).casefold() if m else ""
+    if subject in {"ip", "ipv4", "ipv6", "url", "the", "my", "我的", "这个", "设备", "本机", "机器"}:
+        return ""
+    return subject
+
+
+def _linked(name, value, text):
+    if value["ip"]:
+        try:
+            ip_address(value["ip"].strip("[]"))
+        except ValueError:
+            return False
+    start, end = (name.end(), value.start()) if name.start() < value.start() else (value.end(), name.start())
+    return 0 <= end - start <= 40 and not _LINK.sub("", text[start:end])
+
+
+def _addresses(snap, allowed, subject, hits):
+    """Prefer directly attributed address literals; never construct an address."""
+    from .center import sensitive
+
+    tag = re.compile(r"(?<![a-z0-9_])" + re.escape(subject) + r"(?![a-z0-9_])", re.IGNORECASE)
+    ranked = {r["memory_id"]: r for r in hits}
+    direct, clues = [], []
+    for node in snap.nodes:
+        mid = node["id"]
+        if mid not in allowed or subject not in node["text"].casefold():
+            continue
+        text = node["text"]
+        names = list(tag.finditer(text))
+        if not names or sensitive(text):
+            continue
+        card = ranked.get(mid) or _card(node)
+        # A host may be mentioned alongside a different router or service.
+        # Do not promote that neighbour's address to an answer for this host.
+        literals = list(_ENDPOINT.finditer(text))
+        if any(_linked(name, value, text) for name in names[:12] for value in literals[:12]):
+            direct.append(card)
+        elif not literals and _CLUE.search(text):
+            clues.append(card)
+        if len(direct) >= 12:
+            break
+    return (direct or clues)[:12]
+
+
+def focus(items, plan, snap, allowed, subject=""):
+    """Promote supporting facts only inside the current retrieval allowance."""
+    if subject:
+        return _addresses(snap, allowed, subject, items)
+    if not plan or not plan.topic or (not plan.intro and plan.via == "workspace"):
         return items
     ranked = [r for r in items if plan.belongs(r.get("scope") or "")]
-    # The project name occurs in almost every legacy ticket, but often not
-    # in the root description. Reserve one place even if retrieval was full.
+    others = [r for r in items if not plan.belongs(r.get("scope") or "")]
     if plan.intro:
-        from .center import sensitive
+        from .project_overview import evidence
 
         roots = [root for root in plan.prefixes if root.startswith(routing.PROJECT)]
-        ranked = [r for r in ranked if r["memory_id"] in allowed and not sensitive(r.get("text", ""))]
-        seen = {r["memory_id"] for r in ranked}
-        root = next((r for r in ranked if r.get("scope") in roots), None)
-        needed = max(0, 5 - len(ranked))
-        if roots and (not root or needed):
-            # With a full result set only probe the indexed root scopes.
-            # Avoid sorting every ticket in a large legacy project.
-            select = """SELECT memory_id,scope,text,payload_json FROM memory_nodes
-                        WHERE status='active' AND """
-            if needed:
-                select += """scope GLOB 'projects/*' AND EXISTS (
-                    SELECT 1 FROM json_each(?1) WHERE scope=value OR instr(scope,value||'/')=1)
-                    ORDER BY scope IN (SELECT value FROM json_each(?1)) DESC, """
-            else:
-                select += "scope IN (SELECT value FROM json_each(?1)) ORDER BY "
-            for mid, scope, text, payload in conn.execute(
-                select + "level IN ('core','locked') DESC, importance DESC,confidence DESC,sequence DESC",
-                (json.dumps(roots),),
-            ):
-                if mid not in allowed or mid in seen or sensitive(text):
-                    continue
-                candidate = json.loads(payload)
-                if not root and scope in roots:
-                    root = candidate
-                ranked.append(candidate)
-                needed = max(0, needed - 1)
-                if not needed:
-                    break
-        if root:
-            ranked.remove(root)
-            ranked.insert(0, root)
-    return ranked + [r for r in items if not plan.belongs(r.get("scope") or "")]
+        rows = evidence(snap, roots, allowed, limit=5, hits=ranked)
+        by_id = {r["memory_id"]: r for r in ranked}
+        first = [by_id.pop(n["id"], None) or _card(n) for n in rows]
+        ranked = first + list(by_id.values())
+        # A match on a generic phrase like "是什么" is not evidence for
+        # this specific project. Keep older personal facts naming it.
+        tags = {routing._tag(root.removeprefix(routing.PROJECT)) for root in roots}
+        others = [r for r in others if r.get("level") == "locked" or
+                  not tags.isdisjoint(_tokens(r["text"])) or
+                  (not plan.topic.isascii() and plan.topic in r["text"])]
+    return ranked + others
+
+
+_FILLER = re.compile(
+    r"请问|帮我|告诉我|一下|是什么|什么|多少|怎么|如何|能否|可以|需要|用户|是否|这个|那个|哪个|"
+    r"一个|现在|直接|回答|项目|目前|有没有|知道|我们|还是|已经"
+)
+_STOP = {"and", "the", "which", "what", "how", "about", "where", "your", "can", "you", "this",
+         "that", "does", "with", "tell", "please", "for", "project", "have", "from", "are"}
+
+
+def _anchors(text):
+    """Require a shared content word or CJK bigram for optional core cards."""
+    words = {word for word in _WORD.findall(text.casefold()) if len(word) >= 3 and word not in _STOP}
+    for run in re.findall(r"[一-鿿]+", _FILLER.sub(" ", text)):
+        words.update(run[i:i + 2] for i in range(len(run) - 1))
+    return words
+
+
+def with_digest(items, snap, allowed, query, *, focused):
+    from .center import sensitive
+
+    # Don't undo targeted ranking with loosely related preferences.
+    terms = set() if focused else _anchors(query[:500])
+    pins = []
+    for mid, level in snap.conn.execute(
+        "SELECT memory_id,level FROM memory_nodes WHERE status='active' AND level IN ('core','locked') "
+        "ORDER BY level='locked' DESC,sequence DESC"
+    ):
+        if level == "core" and not terms:
+            break
+        node = snap.nodes_by_id.get(mid) if mid in allowed else None
+        if not node or sensitive(node["text"]):
+            continue
+        if level == "locked" or not terms.isdisjoint(_anchors(node["text"][:500])):
+            pins.append(node)
+            if len(pins) == 3:
+                break
+    by_id = {r["memory_id"]: r for r in items}
+    # Give the strongest direct result first use of the token budget.
+    first = [by_id.pop(items[0]["memory_id"])] if items else []
+    extras = [by_id.pop(n["id"], None) or _card(n) for n in pins
+              if not first or n["id"] != first[0]["memory_id"]]
+    return first + extras + list(by_id.values())
