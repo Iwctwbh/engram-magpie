@@ -275,10 +275,10 @@ function callIds(reply) {
     .filter(id => typeof id === "string" && id && id.length <= 300).slice(0, 32);
 }
 
-function trailingResults(input) {
+function trailingResults(input, end) {
   if (!Array.isArray(input)) return [];
   const results = [];
-  for (let i = input.length - 1; i >= 0 && results.length < 32; i--) {
+  for (let i = end; i >= 0 && results.length < 32; i--) {
     const item = input[i];
     if (item?.role === "tool") {
       results.push([item.tool_call_id, item.content]);
@@ -320,21 +320,59 @@ function backgroundPrompt(text) {
     /^You are performing a CONTEXT CHECKPOINT COMPACTION\.\s+Create a handoff summary for another LLM that will resume the task\./i.test(start);
 }
 
+// DSH can append session/skill reminders as separate role=user messages.
+// Magpie excludes them from ctx.query. Skip only complete, text-only notices
+// at the tail, never scan past a tool, an assistant or a different question.
+function visiblePart(part) {
+  return !part?.thought && !part?.functionResponse &&
+    (!part?.type || part.type === "text" || part.type === "input_text") &&
+    typeof part?.text === "string";
+}
+
+function withoutReminders(text) {
+  if (!text.includes("<system-reminder")) return text;
+  // Scan once even if a long, truncated notice has many opening tags.
+  // A malformed notice is neither user text nor safe to step over.
+  const open = /<system-reminder(?:\s[^<>]*)?>/g;
+  const close = "</system-reminder>";
+  const words = [];
+  let offset = 0, match;
+  while ((match = open.exec(text))) {
+    const end = text.indexOf(close, open.lastIndex);
+    if (end < 0) return null;
+    words.push(text.slice(offset, match.index));
+    offset = open.lastIndex = end + close.length;
+  }
+  return words.join("") + text.slice(offset);
+}
+
+function reminderOnly(msg) {
+  if (msg?.role !== "user" || (msg.type && msg.type !== "message")) return false;
+  const content = msg.content ?? msg.parts;
+  const notice = text => text.trimStart().startsWith("<system-reminder") && withoutReminders(text)?.trim() === "";
+  return typeof content === "string" ? notice(content) :
+    Array.isArray(content) && content.length > 0 && content.every(p => visiblePart(p) && notice(p.text));
+}
+
+function userTexts(content) {
+  const texts = typeof content === "string" ? [content] :
+    Array.isArray(content) ? content.filter(visiblePart).map(p => p.text) : [];
+  return texts.map(withoutReminders).filter(t => t?.trim());
+}
+
 // A cheap gate before sending a single, bounded, visible user turn to the
 // local bridge. It decides if the whole message is a continuation. Never
 // use tools, injected context, titles or assistant messages as the user.
 const followUp = /^(?:那|所以|然后|还有|它|这个|上述|刚才|之前提到的|继续|具体|详细|用的什么|都用了|技术栈呢|怎么部署|你知道还是不知道|(?:请|麻烦)?(?:你)?(?:先)?(?:不要|不用|不必|无需|别|直接)|(?:and|what about|how about|tell me more|does it|is it|what (?:does it|is its)|how (?:does it|do I|is it)|its|it|this project|please|just|answer|don't|do not|no need)\b)/i;
 
-function precedingUser(input, query) {
+function precedingUser(input, query, end) {
   if (!Array.isArray(input) || query.length > 180 || !followUp.test(query)) return "";
-  for (let i = input.length - 2; i >= 0 && i >= input.length - 12; i--) {
+  for (let i = end - 1; i >= 0 && i >= end - 11; i--) {
     const msg = input[i];
-    if (msg?.role !== "user") continue;
+    if (msg?.role !== "user" || reminderOnly(msg)) continue;
     const content = msg.content ?? msg.parts;
     if (Array.isArray(content) && content.some(p => p?.type === "tool_result" || p?.functionResponse)) continue;
-    const text = typeof content === "string" ? content : Array.isArray(content)
-      ? content.filter(p => !p?.thought && (!p?.type || p.type === "input_text" || p.type === "text"))
-        .map(p => typeof p?.text === "string" ? p.text : "").join("\n") : "";
+    const text = userTexts(content).join("\n");
     const clean = text.replace(/^\s*\[engram-context\][\s\S]*?\[\/engram-context\]\s*/, "").trim();
     if (backgroundPrompt(clean)) continue;
     if (clean.length > 500 || /^(?:# AGENTS\.md|<.*?>)|不要记住|不要保存|不记录|别记住|do not (save|remember)|don't remember/i.test(clean)) return "";
@@ -395,15 +433,17 @@ export async function onRequest(body, ctx) {
   if (!field) return;
   const input = body[field];
   const simple = field === "input" && typeof input === "string";
+  let end = Array.isArray(input) ? input.length - 1 : -1;
+  while (end >= 0 && reminderOnly(input[end])) end--;
   const last = simple
     ? { role: "user", content: input }
-    : Array.isArray(input) && input.at(-1);
-  const results = trailingResults(input);
+    : end >= 0 && input[end];
+  const results = trailingResults(input, end);
   const parts = last?.content ?? last?.parts;
-  const texts = Array.isArray(parts) ? parts.map(p => p?.text) : [parts];
-  if (last?.role === "user" && texts.some(t => typeof t === "string" && backgroundPrompt(t))) return;
+  const texts = last?.role === "user" ? userTexts(parts) : [];
+  if (texts.some(t => backgroundPrompt(t) || t.includes("[engram-context]") || t.includes("[engram-internal]"))) return;
   const userTurn = !results.length && last?.role === "user" && query && query.length <= 4000 &&
-    texts.some(t => typeof t === "string" && t.includes(query));
+    texts.some(t => t.includes(query));
   if (!userTurn && (!results.length || !ctx.session || results.some(([id]) =>
       typeof id !== "string" || !id || id.length > 300))) return;
   ctx.state.engramKey = ctx.key.id;
@@ -432,7 +472,7 @@ export async function onRequest(body, ctx) {
   }
   ctx.state.engram = query;
   try {
-    const prior = ctx.state.engramMetadata.session ? "" : precedingUser(input, query);
+    const prior = ctx.state.engramMetadata.session ? "" : precedingUser(input, query, end);
     const result = await bridge("recall", query, ctx, config, prior ? {previous_user: prior} : {});
     if (/^[0-9a-f]{32}$/.test(result?.log_ref || "")) ctx.state.engramLogRef = result.log_ref;
     ctx.state.engramContext = result?.capture_context === true;
@@ -454,7 +494,9 @@ export async function onRequest(body, ctx) {
         { type: field === "input" ? "input_text" : "text", text: note },
         ...parts,
       ];
-    return { ...body, [field]: [...input.slice(0, -1), item] };
+    const updated = input.slice();
+    updated[end] = item;
+    return { ...body, [field]: updated };
   } catch {
     ctx.report?.("unavailable", 0);
   }
