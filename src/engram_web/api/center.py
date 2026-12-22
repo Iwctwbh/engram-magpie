@@ -486,6 +486,10 @@ def bridge(
             raise HTTPException(403, "网关记忆空间不可用") from exc
     c = state.center
     scope = bridge_scope(c, event)
+    # An older hook can still send agent maintenance prompts during an update.
+    # Do not search, change the session topic, or count it as gateway activity.
+    if event.gateway and operation in ("recall", "capture", "evidence") and recall.is_background_prompt(event.text):
+        return {"items": [], "context": ""} if operation == "recall" else {"state": "skipped"}
     c.put("last", str(int(time.time())))
     source = event.provenance(scope)
 

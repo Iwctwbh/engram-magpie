@@ -310,11 +310,23 @@ function event(text, ctx, extra = {}) {
   };
 }
 
-// One bounded, visible user message for local topic resolution only. Never
-// treat tool results, an injected context block or an assistant as the user.
+// DSH titles and Codex compaction can have an ordinary user role. Check the
+// specific frame before arming recall, staging or the offline fallback.
+// Keep in sync with recall.is_background_prompt for older/offline clients.
+function backgroundPrompt(text) {
+  const start = text.trimStart();
+  return /^Generate the session title from this JSON array of human messages:\s*\[\s*\{\s*"(?:seq|text)"\s*:/i.test(start) ||
+    /^Update the session title from this JSON object:\s*\{\s*"(?:currentTitle|messages)"\s*:/i.test(start) ||
+    /^You are performing a CONTEXT CHECKPOINT COMPACTION\.\s+Create a handoff summary for another LLM that will resume the task\./i.test(start);
+}
+
+// A cheap gate before sending a single, bounded, visible user turn to the
+// local bridge. It decides if the whole message is a continuation. Never
+// use tools, injected context, titles or assistant messages as the user.
+const followUp = /^(?:那|所以|然后|还有|它|这个|上述|刚才|之前提到的|继续|具体|详细|用的什么|都用了|技术栈呢|怎么部署|你知道还是不知道|(?:请|麻烦)?(?:你)?(?:先)?(?:不要|不用|不必|无需|别|直接)|(?:and|what about|how about|tell me more|does it|is it|what (?:does it|is its)|how (?:does it|do I|is it)|its|it|this project|please|just|answer|don't|do not|no need)\b)/i;
+
 function precedingUser(input, query) {
-  if (!Array.isArray(input) || query.length > 180 ||
-      !/^(?:那|所以|然后|还有|它|这个|上述|刚才|之前提到的|继续|具体|详细|用的什么|都用了|技术栈呢|怎么部署|不要去找|你知道还是不知道|(?:and|what about|how about|tell me more|does it|is it|what (?:does it|is its)|how (?:does it|do I|is it)|its|it|this project)\b)/i.test(query)) return "";
+  if (!Array.isArray(input) || query.length > 180 || !followUp.test(query)) return "";
   for (let i = input.length - 2; i >= 0 && i >= input.length - 12; i--) {
     const msg = input[i];
     if (msg?.role !== "user") continue;
@@ -324,6 +336,7 @@ function precedingUser(input, query) {
       ? content.filter(p => !p?.thought && (!p?.type || p.type === "input_text" || p.type === "text"))
         .map(p => typeof p?.text === "string" ? p.text : "").join("\n") : "";
     const clean = text.replace(/^\s*\[engram-context\][\s\S]*?\[\/engram-context\]\s*/, "").trim();
+    if (backgroundPrompt(clean)) continue;
     if (clean.length > 500 || /^(?:# AGENTS\.md|<.*?>)|不要记住|不要保存|不记录|别记住|do not (save|remember)|don't remember/i.test(clean)) return "";
     return excerpt(clean, 500);
   }
@@ -372,7 +385,7 @@ async function bridge(operation, text, ctx, { port, token }, extra = {}) {
 export async function onRequest(body, ctx) {
   if (!ctx || !allowedKey(ctx)) return;
   const query = typeof ctx.query === "string" ? ctx.query.trim() : "";
-  if (query.includes("[engram-context]") || query.includes("[engram-internal]")) return;
+  if (query.includes("[engram-context]") || query.includes("[engram-internal]") || backgroundPrompt(query)) return;
   const field = {
     chat: "messages",
     anthropic: "messages",
@@ -388,6 +401,7 @@ export async function onRequest(body, ctx) {
   const results = trailingResults(input);
   const parts = last?.content ?? last?.parts;
   const texts = Array.isArray(parts) ? parts.map(p => p?.text) : [parts];
+  if (last?.role === "user" && texts.some(t => typeof t === "string" && backgroundPrompt(t))) return;
   const userTurn = !results.length && last?.role === "user" && query && query.length <= 4000 &&
     texts.some(t => typeof t === "string" && t.includes(query));
   if (!userTurn && (!results.length || !ctx.session || results.some(([id]) =>

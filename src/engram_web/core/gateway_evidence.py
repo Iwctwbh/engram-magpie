@@ -8,7 +8,7 @@ import json
 import secrets
 import time
 
-from . import routing
+from . import recall, routing
 from .center import digest, sensitive
 
 TTL = 1800
@@ -20,7 +20,7 @@ def enabled(options):
 
 
 def clean(value, limit):
-    if not isinstance(value, str) or not value.strip() or sensitive(value):
+    if not isinstance(value, str) or not value.strip() or recall.is_background_prompt(value) or sensitive(value):
         return ""
     if any(marker in value for marker in ("[engram-context]", "[engram-internal]", "data:image/")):
         return ""

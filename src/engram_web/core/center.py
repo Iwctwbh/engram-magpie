@@ -726,6 +726,7 @@ class Center:
                         turns = [
                             turn for turn in (json.loads(prior[0]) if prior else [])
                             if isinstance(turn, dict) and turn["ts"] > now - 1800
+                            and not recall.is_background_prompt(turn.get("text"))
                         ]
                         if turns:
                             meta["_prior"] = [turn["text"] for turn in turns]
@@ -766,6 +767,12 @@ class Center:
                 "SELECT body FROM gateway_meta WHERE stage='job' AND id=?", (job["id"],)
             ).fetchone()
         turn = journal.read_turn(self, job["id"], source_event)
+        if recall.is_background_prompt(turn["message"]):
+            # Already journaled by a previous release. Leave the event intact
+            # and acknowledge it without contacting the extraction model.
+            with self.db() as db:
+                automation.log(db, job["id"], turn["scope"], "skip", "已跳过 Agent 的自动标题或上下文压缩请求")
+            return "filtered"
         config = self.extraction_config(opt)
         imported = turn["origin"] == "history"
         staged = json.loads(meta[0]) if meta else {}
@@ -776,7 +783,9 @@ class Center:
         job_evidence = staged.get("_evidence", [])
         if imported or not opt.capture_context:
             job_evidence = []
-        prior = staged.get("_prior", []) if staged.get("_prior_until", 0) >= time.time() else []
+        prior = []
+        if staged.get("_prior_until", 0) >= time.time():
+            prior = [text for text in staged.get("_prior", []) if not recall.is_background_prompt(text)]
         message = turn["message"]
         scope = turn["scope"]
         plan = None
@@ -1196,9 +1205,7 @@ class Center:
                 def hook(q, k, allowed):
                     return self.vectors(snap.conn, q, k, allowed)
 
-            if plan and plan.topic and (plan.via in ("previous", "session")
-                                        or (plan.intro and plan.topic.casefold() not in query.casefold())):
-                query = (plan.topic + " " + query)[:4000]
+            query = recall.search_query(query, plan)
             trace = service.retrieve(query, limit=12, vector_hook=hook, **filters)
             allowed = service.allowed_ids(**filters)
             # Keep the operating cost of lexical recall proportional to the hit set.
@@ -1222,19 +1229,26 @@ class Center:
                 if plan and plan.topic and (plan.intro or plan.via != "workspace"):
                     # Reserve room for the requested project before unrelated
                     # core summaries consume the budget. Locked cards remain mandatory.
-                    items.sort(key=lambda row: not plan.belongs(row.get("scope", "")))
+                    items.sort(key=lambda row: (
+                        not plan.belongs(row.get("scope") or ""),
+                        plan.intro and row.get("scope") not in plan.prefixes,
+                    ))
             rows = {
                 r["memory_id"]
                 for r in items
                 if r["memory_id"] in allowed and not sensitive(r.get("text", ""))
             }
-            preamble = ""
+            preamble = summary = ""
             if plan and plan.intro and plan.topic and plan.prefixes and rows:
                 from .project_overview import current
 
                 summary = current(snap.conn, plan.topic, plan.prefixes, allowed)
                 if summary:
                     preamble = f"项目概述（AI 根据账本提炼） · {plan.topic}\n{summary}"
+                else:
+                    # Identify a known project without claiming anything about
+                    # its business purpose or generating a new AI summary.
+                    preamble = f"当前用户账本中的项目 · {plan.topic}"
             packager = ContextPackager(snap.conn, as_of=service.as_of)
             def pack(header):
                 return packager.package(items, query=query, budget_tokens=opt.budget,
@@ -1255,7 +1269,7 @@ class Center:
                 diagnostics.update(results=[refs[i] for i in relevant],
                                    appended=[refs[i] for i in rendered if i not in ranked_ids],
                                    references=len(ids) - len(rendered),
-                                   overview=bool(preamble))
+                                   overview=bool(summary and preamble))
             matched = []
             if scopes and relevant:
                 marks = ",".join("?" for _ in relevant)
