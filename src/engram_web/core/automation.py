@@ -8,7 +8,7 @@ from engram.application.candidates import PROTECTED_FIELDS, submit
 from engram.domain.times import normalize_ts
 from engram.provenance import writer_context
 
-from . import adjudication
+from . import activity, adjudication
 
 WINDOW = 7 * 86400
 SOURCE_FIELDS = ("project", "workspace", "workspace_name", "device", "agent", "via_agent", "evidence_kind", "routing",
@@ -21,10 +21,12 @@ def source(meta):
 
 def log(db, mid, scope, action, reason, decision=None):
     """Keep only fixed labels, score and a reference, never model output or chat text."""
-    db.execute(
+    written = db.execute(
         "INSERT INTO ai_log VALUES(?,?,?,?,?,?)",
         (int(time.time()), mid, scope, action, reason, (decision or {}).get("score")),
     )
+    if event_id := activity.current_turn.get():
+        db.execute("INSERT OR REPLACE INTO ai_log_links VALUES(?,?)", (written.lastrowid, event_id))
     db.execute("DELETE FROM ai_log WHERE rowid <= (SELECT max(rowid) FROM ai_log)-200")
 
 

@@ -149,7 +149,8 @@ def flush(center):
             db.executemany("UPDATE job_events SET stored=1,chunk=?,byte_offset=? WHERE event_id=?",
                            [(*locations[e["id"]], e["id"]) for e in turns])
             if turns:
-                activity.record(db, "journal", "recorded", f"已记录 {len(turns)} 条原始事件，等待 AI 提炼")
+                activity.record(db, "journal", "recorded", f"已记录 {len(turns)} 条原始事件，等待 AI 提炼",
+                                turns=[e["id"] for e in turns])
 
 
 def drain(center):

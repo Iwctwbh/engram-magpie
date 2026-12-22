@@ -310,6 +310,26 @@ function event(text, ctx, extra = {}) {
   };
 }
 
+// One bounded, visible user message for local topic resolution only. Never
+// treat tool results, an injected context block or an assistant as the user.
+function precedingUser(input, query) {
+  if (!Array.isArray(input) || query.length > 180 ||
+      !/^(?:那|所以|然后|还有|它|这个|上述|刚才|之前提到的|继续|具体|详细|用的什么|都用了|技术栈呢|怎么部署|不要去找|你知道还是不知道|(?:and|what about|how about|tell me more|does it|is it|what (?:does it|is its)|how (?:does it|do I|is it)|its|it|this project)\b)/i.test(query)) return "";
+  for (let i = input.length - 2; i >= 0 && i >= input.length - 12; i--) {
+    const msg = input[i];
+    if (msg?.role !== "user") continue;
+    const content = msg.content ?? msg.parts;
+    if (Array.isArray(content) && content.some(p => p?.type === "tool_result" || p?.functionResponse)) continue;
+    const text = typeof content === "string" ? content : Array.isArray(content)
+      ? content.filter(p => !p?.thought && (!p?.type || p.type === "input_text" || p.type === "text"))
+        .map(p => typeof p?.text === "string" ? p.text : "").join("\n") : "";
+    const clean = text.replace(/^\s*\[engram-context\][\s\S]*?\[\/engram-context\]\s*/, "").trim();
+    if (clean.length > 500 || /^(?:# AGENTS\.md|<.*?>)|不要记住|不要保存|不记录|别记住|do not (save|remember)|don't remember/i.test(clean)) return "";
+    return excerpt(clean, 500);
+  }
+  return "";
+}
+
 async function fallback(ctx) {
   const auto = await read("magpie-auto.json");
   if (!auto?.profile || auto.profile !== ctx.state.engramProfile ||
@@ -398,7 +418,9 @@ export async function onRequest(body, ctx) {
   }
   ctx.state.engram = query;
   try {
-    const result = await bridge("recall", query, ctx, config);
+    const prior = ctx.state.engramMetadata.session ? "" : precedingUser(input, query);
+    const result = await bridge("recall", query, ctx, config, prior ? {previous_user: prior} : {});
+    if (/^[0-9a-f]{32}$/.test(result?.log_ref || "")) ctx.state.engramLogRef = result.log_ref;
     ctx.state.engramContext = result?.capture_context === true;
     if (!result?.context) {
       ctx.report?.("empty", 0);
@@ -434,7 +456,7 @@ export async function onResponse(reply, ctx) {
       if (config.port !== ctx.state.engramPort ||
           (ctx.state.engramProfile ? config.profile !== ctx.state.engramProfile :
             config.pid !== ctx.state.engramPid)) return;
-      const extra = {};
+      const extra = ctx.state.engramLogRef ? {log_ref: ctx.state.engramLogRef} : {};
       if (ctx.state.engramContext) {
         if (ctx.state.engramTurn) {
           extra.turn = ctx.state.engramTurn;

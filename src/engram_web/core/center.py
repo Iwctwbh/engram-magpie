@@ -30,6 +30,7 @@ from . import (
     ledger_sync,
     magpie,
     observations,
+    recall,
     reclassification,
     routing,
 )
@@ -106,6 +107,8 @@ class Center:
         self._ready = False
         self._learning_epoch = 0
         self._routes_loaded = False
+        self.topic_lock = threading.Lock()
+        self.topics = {}
 
     @contextmanager
     def db(self):
@@ -141,6 +144,10 @@ class Center:
                 CREATE TABLE IF NOT EXISTS ai_log(
                     ts INTEGER,id TEXT,scope TEXT,action TEXT,reason TEXT,score REAL);
                 CREATE INDEX IF NOT EXISTS ai_log_by_id_action ON ai_log(id,action);
+                CREATE TABLE IF NOT EXISTS ai_log_links(seq INTEGER PRIMARY KEY,turn_id TEXT);
+                CREATE TRIGGER IF NOT EXISTS clear_log_link AFTER DELETE ON ai_log BEGIN
+                    DELETE FROM ai_log_links WHERE seq=OLD.rowid;
+                END;
                 CREATE TABLE IF NOT EXISTS gateway_log(
                     ts INTEGER,operation TEXT,scope TEXT,result TEXT,hits INTEGER,source TEXT);
                 CREATE TABLE IF NOT EXISTS operation_log(
@@ -184,14 +191,23 @@ class Center:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
 
-    def track_gateway(self, operation, scope, result, provenance, hits=None, *, searched=(), matched=()):
+    def track_gateway(self, operation, scope, result, provenance, hits=None, *, searched=(), matched=(),
+                      topic="", via="", results=(), appended=(), references=0, overview=False, trace=""):
         """Diagnostics stay in this user's local DB. Never copy a query or key into the log."""
         context = {} if result in ("disabled", "skipped") else automation.source(provenance)
         context.pop("session_digest", None)
         if searched and result not in ("disabled", "skipped"):
             context["searched"] = list(searched)
             context["matched"] = list(matched)
+            context.update(topic=topic, via=via, attached=len(appended), references=references, overview=overview,
+                           _results=results, _appended=appended, _trace=trace)
         with self.db() as db:
+            if result == "queued" and provenance.get("_event_id"):
+                context["_turns"] = [provenance["_event_id"]]
+                if provenance.get("_trace"):
+                    db.execute("""UPDATE gateway_log SET source=json_set(source,'$._turns',json(?))
+                                  WHERE operation='recall' AND json_extract(source,'$._trace')=?""",
+                               (json.dumps(context["_turns"]), provenance["_trace"]))
             db.execute(
                 "INSERT INTO gateway_log VALUES(?,?,?,?,?,?)",
                 (int(time.time()), operation, scope, result, hits, json.dumps(context, ensure_ascii=False)),
@@ -279,6 +295,9 @@ class Center:
                 ):
                     self.put(name + "_since", str(time.time()))
             self.put("options", opt.model_dump_json())
+            if not opt.recall or before.routes != opt.routes:
+                with self.topic_lock:
+                    self.topics.clear()
             if (before.learn, before.confirm, before.capture_context, before.magpie_model, before.model,
                     before.ai_routing, before.routes) != (
                 opt.learn,
@@ -689,6 +708,11 @@ class Center:
                     journal.register(db, key)
                 if inserted.rowcount and provenance and not history:
                     meta = dict(provenance)
+                    meta.pop("_trace", None)
+                    if opt.learn:
+                        provenance["_event_id"] = db.execute(
+                            "SELECT event_id FROM job_events WHERE id=?", (key,)
+                        ).fetchone()[0]
                     if opt.learn and opt.confirm and session:
                         # No transcript reads. Only previously learned user turns
                         # of this same caller, workspace and project can help
@@ -872,6 +896,8 @@ class Center:
         with self.lock:
             self._routes_loaded = False
             self._learning_epoch += 1
+            with self.topic_lock:
+                self.topics.clear()
 
     def sync_now(self, *, automatic=False):
         if not self.sync_lock.acquire(blocking=False):
@@ -904,7 +930,7 @@ class Center:
             self.put("sync_status", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
             self.put("sync_time", str(int(time.time())))
             with self.db() as db:
-                activity.record(db, "sync", "success", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
+                activity.synced(db, result, digest(opt.sync_repo))
             return result
         except Exception as exc:
             reason = (
@@ -1054,7 +1080,7 @@ class Center:
             if not opt.learn:
                 return
             job = db.execute(
-                """SELECT j.* FROM jobs j JOIN job_events e ON e.id=j.id
+                """SELECT j.*,e.event_id AS turn_id FROM jobs j JOIN job_events e ON e.id=j.id
                    WHERE e.stored=1 AND attempt<3 AND due<=? ORDER BY due,j.rowid LIMIT 1""", (time.time(),)
             ).fetchone()
         if job:
@@ -1062,7 +1088,8 @@ class Center:
                 if epoch != self._learning_epoch or opt != self.options() or not self.exists(job["id"]):
                     return
             try:
-                result = self.extract(job, opt, epoch=epoch)
+                with activity.turn(job["turn_id"]):
+                    result = self.extract(job, opt, epoch=epoch)
             except Exception:
                 with self.lock, self.db() as db:
                     if epoch != self._learning_epoch:
@@ -1073,7 +1100,8 @@ class Center:
                     )
                     exhausted = job["attempt"] >= 2
                     activity.record(db, "ai", "failed" if exhausted else "retry",
-                                   "提取失败，已重试两次" if exhausted else "提取失败，稍后自动重试", job["scope"])
+                                   "提取失败，已重试两次" if exhausted else "提取失败，稍后自动重试", job["scope"],
+                                   turns=[job["turn_id"]])
                 raise
             # Never acknowledge a response after the user paused learning,
             # even when they already resumed it before the model returned.
@@ -1150,7 +1178,8 @@ class Center:
         finally:
             self.vector_lock.release()
 
-    def search(self, query, scope=None, *, gateway=False, scopes=None):
+    def search(self, query, scope=None, *, gateway=False, scopes=None, plan=None,
+               prefixes=(), diagnostics=None):
         opt = self.options()
         if sensitive(query) or not query.strip():
             return {"items": [], "context": ""}
@@ -1159,25 +1188,28 @@ class Center:
                 snap.conn, config=RetrievalConfig(strategy="trigram-or", validity_mode="at")
             )
             selected = scopes or ([scope] if scope else None)
-            filters = {"statuses": ("active",), "scopes": selected}
+            filters = {"statuses": ("active",), "scopes": selected,
+                       "scope_prefixes": plan.prefixes if plan else prefixes}
             hook = None
             if opt.semantic:
 
                 def hook(q, k, allowed):
                     return self.vectors(snap.conn, q, k, allowed)
 
+            if plan and plan.topic and (plan.via in ("previous", "session")
+                                        or (plan.intro and plan.topic.casefold() not in query.casefold())):
+                query = (plan.topic + " " + query)[:4000]
             trace = service.retrieve(query, limit=12, vector_hook=hook, **filters)
             allowed = service.allowed_ids(**filters)
             # Keep the operating cost of lexical recall proportional to the hit set.
-            items = list(trace["fused"])
+            items = recall.focus(list(trace["fused"]), plan, snap.conn, allowed)
+            ranked_ids = {r["memory_id"] for r in items}
+            pinned = []
             if gateway and opt.digest and selected:
-                pinned = []
-                marks = ",".join("?" for _ in selected)
                 for mid, payload in snap.conn.execute(
                     "SELECT memory_id,payload_json FROM memory_nodes "
-                    f"WHERE status='active' AND level IN ('core','locked') AND scope IN ({marks}) "
-                    "ORDER BY level='locked' DESC,sequence DESC",
-                    selected,
+                    "WHERE status='active' AND level IN ('core','locked') "
+                    "ORDER BY level='locked' DESC,sequence DESC"
                 ):
                     if mid in allowed:
                         item = json.loads(payload)
@@ -1187,28 +1219,51 @@ class Center:
                                 break
                 keys = {r["memory_id"] for r in pinned}
                 items = pinned + [r for r in items if r["memory_id"] not in keys]
+                if plan and plan.topic and (plan.intro or plan.via != "workspace"):
+                    # Reserve room for the requested project before unrelated
+                    # core summaries consume the budget. Locked cards remain mandatory.
+                    items.sort(key=lambda row: not plan.belongs(row.get("scope", "")))
             rows = {
                 r["memory_id"]
                 for r in items
                 if r["memory_id"] in allowed and not sensitive(r.get("text", ""))
             }
-            packed = ContextPackager(snap.conn, as_of=service.as_of).package(
-                items,
-                query=query,
-                budget_tokens=opt.budget,
-                detail="compact",
-                max_results=5,
-                allowed_ids=set(rows),
-            )
+            preamble = ""
+            if plan and plan.intro and plan.topic and plan.prefixes and rows:
+                from .project_overview import current
+
+                summary = current(snap.conn, plan.topic, plan.prefixes, allowed)
+                if summary:
+                    preamble = f"项目概述（AI 根据账本提炼） · {plan.topic}\n{summary}"
+            packager = ContextPackager(snap.conn, as_of=service.as_of)
+            def pack(header):
+                return packager.package(items, query=query, budget_tokens=opt.budget,
+                                        detail="compact", max_results=5, allowed_ids=rows,
+                                        preamble=header)
+            packed = pack(preamble)
+            if preamble and not any(r.get("text") and plan.belongs(r.get("scope") or "") for r in packed["items"]):
+                preamble = ""
+                packed = pack("")
             ids = [r["memory_id"] for r in packed["items"] if r["memory_id"] in rows]
+            rendered = [r["memory_id"] for r in packed["items"] if r.get("text") and r["memory_id"] in rows]
+            relevant = [i for i in rendered if i in ranked_ids]
+            if diagnostics is not None:
+                refs = {mid: [mid, digest(sc, text)] for mid, sc, text in snap.conn.execute(
+                    "SELECT memory_id,scope,text FROM memory_nodes WHERE memory_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(ids),)
+                )}
+                diagnostics.update(results=[refs[i] for i in relevant],
+                                   appended=[refs[i] for i in rendered if i not in ranked_ids],
+                                   references=len(ids) - len(rendered),
+                                   overview=bool(preamble))
             matched = []
-            if scopes and ids:
-                marks = ",".join("?" for _ in ids)
+            if scopes and relevant:
+                marks = ",".join("?" for _ in relevant)
                 matched = [r[0] for r in snap.conn.execute(
-                    f"SELECT DISTINCT scope FROM memory_nodes WHERE memory_id IN ({marks}) ORDER BY scope", ids
+                    f"SELECT DISTINCT scope FROM memory_nodes WHERE memory_id IN ({marks}) ORDER BY scope", relevant
                 )]
         with self.db() as db:
-            db.execute("INSERT INTO activity VALUES(?,?)", (int(time.time()), int(bool(ids))))
+            db.execute("INSERT INTO activity VALUES(?,?)", (int(time.time()), int(bool(relevant))))
             db.execute("DELETE FROM activity WHERE ts<?", (time.time() - 90 * 86400,))
         result = {"items": ids, "context": packed["markdown"] if ids else ""}
         if scopes and gateway:

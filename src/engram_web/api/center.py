@@ -6,8 +6,9 @@ import os
 import re
 import time
 from typing import Literal
+from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from engram.paths import atomic_write_text
@@ -17,7 +18,9 @@ from ..core import (
     automation,
     gateway_evidence,
     journal,
+    project_overview,
     projects,
+    recall,
     reclassification,
     routing,
 )
@@ -57,6 +60,8 @@ class Event(BaseModel):
     call_ids: list[str] = Field(default_factory=list, max_length=32)
     turn: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     evidence_action: str = Field(default="", max_length=16)
+    previous_user: str = Field(default="", max_length=500)
+    log_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
 
     def provenance(self, scope="global"):
         if not self.gateway or not self.key:
@@ -109,6 +114,11 @@ def overview(
     options = c.options()
     if group_projects:
         routing.restore(c)
+    def selection(available):
+        if group_projects and routing.project_part(scope):
+            return json.dumps([s for s in available if s and routing.library_group(s, groups) == scope] or [scope])
+        return json.dumps([scope])
+
     since = int(time.time()) - int(days) * 86400
     inbox_order = {
         "recent": "created DESC,id",
@@ -126,7 +136,6 @@ def overview(
     }[sort]
     with c.db() as db:
         groups = routing.grouped_scopes(db, options) if group_projects else {}
-        selected = json.dumps(routing.members(scope, groups))
         searches, hits = db.execute(
             "SELECT count(*),coalesce(sum(hit),0) FROM activity WHERE ts>=?", (since,)
         ).fetchone()
@@ -137,7 +146,7 @@ def overview(
             "SELECT ts,scope,action,reason,score FROM ai_log ORDER BY rowid DESC LIMIT 20"
         )] if include_logs else []
         gateway_activity = [
-            {**dict(r), "source": json.loads(r["source"])}
+            {**dict(r), "source": activity.public_source(json.loads(r["source"]))}
             for r in db.execute(
                 "SELECT ts AS time,operation,scope,result,hits,source FROM gateway_log ORDER BY rowid DESC LIMIT 20"
             )
@@ -161,7 +170,7 @@ def overview(
                 AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope IN (SELECT value FROM json_each(?)))
                 ORDER BY """ + inbox_order + """ LIMIT 31 OFFSET ?""",
-                ("pending" if status == "conflict" else status, status, status, status, q, scope, selected, offset),
+                ("pending" if status == "conflict" else status, status, status, status, q, scope, selection(scopes), offset),
             ).fetchall()
             rows = [dict(r) for r in rows]
             for row in rows:
@@ -184,7 +193,7 @@ def overview(
                 WHERE (status=? OR (?='archive' AND status IN ('expired','superseded','retracted')))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope IN (SELECT value FROM json_each(?)))
                 ORDER BY """ + memory_order + """ LIMIT 31 OFFSET ?""",
-                (status, status, q, scope, selected, offset),
+                (status, status, q, scope, selection(scopes), offset),
             )
             rows = [dict(zip((col[0] for col in cursor.description), r)) for r in cursor]
             for row in rows:
@@ -205,7 +214,7 @@ def overview(
             (since,),
         ).fetchone()[0]
     for row in rows:
-        grouped = routing.display_group(row["scope"] or "", groups)
+        grouped = routing.library_group(row["scope"] or "", groups) if group_projects else row["scope"]
         if grouped and grouped != row["scope"]:
             row["projectScope"] = grouped
     return {
@@ -215,7 +224,7 @@ def overview(
         "syncTime": c.get("sync_time"),
         "syncStatus": c.get("sync_status"),
         "options": options,
-        "scopes": sorted({routing.display_group(s, groups) for s in scopes if s}),
+        "scopes": sorted({routing.library_group(s, groups) if group_projects else s for s in scopes if s}),
         "rows": [dict(r) for r in rows[:30]],
         "more": len(rows) > 30,
         "created": created,
@@ -248,6 +257,15 @@ def logs(request: Request):
     return {"events": activity.timeline(c)}
 
 
+@router.get("/logs/preview")
+def log_preview(request: Request, response: Response, ref: str = Query(pattern=r"^[0-9a-f]{64}$")):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return activity.preview(request.app.state.center, ref)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 class ProjectBinding(BaseModel):
     workspace_id: str = Field(pattern=r"^[a-f0-9]{64}$")
     previous: str = Field(min_length=1, max_length=100)
@@ -262,6 +280,20 @@ class ProjectSplit(BaseModel):
 @router.get("/projects")
 def project_directory(request: Request):
     return routing.directory(request.app.state.center)
+
+
+class OverviewRequest(BaseModel):
+    project: str = Field(min_length=1, max_length=100)
+    expected: str = Field(default="", max_length=64)
+    confirmed: bool = Field(default=False, strict=True)
+
+
+@router.post("/projects/overview")
+def summarize_project(request: Request, body: OverviewRequest):
+    try:
+        return project_overview.generate(request.app.state.center, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 class ClassificationRequest(BaseModel):
@@ -397,7 +429,7 @@ def search(request: Request, event: Event, scope: str = "", group_projects: bool
         routing.restore(c)
         with c.db() as db:
             selected = routing.members(scope, routing.grouped_scopes(db, c.options()))
-    return c.search(event.text, scope or None, scopes=selected)
+    return c.search(event.text, scope or None, scopes=selected, prefixes=selected or ())
 
 
 def bridge_scope(c, event: Event):
@@ -489,17 +521,25 @@ def bridge(
     if operation == "recall" and not options.recall:
         track("disabled")
         return {"items": [], "context": "", "capture_context": use_context}
-    scopes = (routing.layers(c, options, scope, source)
-              if operation == "recall" and event.gateway else [scope])
-    result = c.search(event.text, scope, gateway=operation == "recall", scopes=scopes)
+    plan = None
+    if operation == "recall" and event.gateway:
+        plan = recall.plan(c, options, scope, source, event.text, event.previous_user)
+    scopes = plan.scopes if plan else [scope]
+    details = {}
+    result = c.search(event.text, scope, gateway=operation == "recall", scopes=scopes,
+                      plan=plan, diagnostics=details)
     if operation == "recall":
         result["capture_context"] = use_context
-        track("hit" if result.get("items") else "miss", len(result["items"]),
-              searched=scopes, matched=result.pop("matched", []))
+        if plan:
+            result["log_ref"] = uuid4().hex
+            details.update(topic=plan.topic, via=plan.via, trace=result["log_ref"])
+        hits = len(details.get("results", ()))
+        track("hit" if hits else "miss", hits, searched=scopes,
+              matched=result.pop("matched", []), **details)
         state.search_bus.publish({
             "layer": "gateway", "operation": "recall", "mode": "recall",
             "query": "", "scope": scope,
-            "hits": len(result.get("items", [])),
+            "hits": hits,
         })
     return result
 

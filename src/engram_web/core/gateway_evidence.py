@@ -75,6 +75,8 @@ def stage(center, event, scope):
                 return denied
             turn = secrets.token_hex(16)
             data = {"query": event.text, "tools": [], "source": event.provenance(scope)}
+            if event.log_ref:
+                data["source"]["_trace"] = event.log_ref
         elif event.evidence_action == "resume":
             matches = [
                 row["session"] for row in db.execute(
@@ -110,6 +112,8 @@ def stage(center, event, scope):
 def capture(center, event, scope):
     """Do not treat an unmatched tool result or an expired turn as a new user message."""
     source = event.provenance(scope)
+    if event.log_ref:
+        source["_trace"] = event.log_ref
     query = event.text
     session = digest(event.session) if event.session else ""
     with center.lock:

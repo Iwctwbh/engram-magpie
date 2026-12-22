@@ -108,6 +108,14 @@ def display_group(scope, groups):
     return scope
 
 
+def library_group(scope, groups):
+    """Roll legacy descendants up to a project while preserving any device prefix."""
+    project = project_part(scope)
+    if project:
+        scope = scope.removesuffix(project) + PROJECT + project[len(PROJECT):].partition("/")[0]
+    return display_group(scope, groups)
+
+
 def _generic(meta):
     leaf = meta.get("workspace_name", "").casefold()
     return leaf in _GENERIC or bool(re.fullmatch(r"[a-z]:", leaf))
@@ -179,7 +187,7 @@ def _mentioned(value, texts):
 def _ledger_projects(center, *, active=False):
     """Names only. Old ledgers may have project scopes with no local directory entry."""
     with center.state.snapshots.lease() as snap:
-        return {project_part(scope).removeprefix(PROJECT) for scope, in snap.conn.execute(
+        return {project_part(scope).removeprefix(PROJECT).partition("/")[0] for scope, in snap.conn.execute(
             "SELECT DISTINCT scope FROM memory_nodes WHERE (scope GLOB 'projects/*' "
             "OR scope GLOB 'devices/*/projects/*')"
             + (" AND status='active'" if active else "")
@@ -487,6 +495,12 @@ def prepare(center, opt, scope, meta, message="", evidence=()):
         with center.db() as db:
             link = db.execute("SELECT mode FROM project_links WHERE id=?", (wid,)).fetchone()
             fixed = (link is not None and link["mode"] == "fixed") or bool(project and not link)
+    if not fixed:
+        from .recall import is_topic_question
+
+        # Asking about an existing project is not proof that this folder
+        # belongs to it. In particular, don't bind a generic workspace here.
+        fixed = is_topic_question(center, opt, message, project)
     return {
         "current": project, "fixed": fixed, "device_known": bool(_machine(meta)),
         "session_only": _generic(meta),
@@ -635,6 +649,8 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
 
 def directory(center):
     """Read the local project directory for the selected user only."""
+    from .project_overview import enrich
+
     restore(center)
     opt = center.options()
     blocked = restricted(opt)
@@ -659,7 +675,7 @@ def directory(center):
             project = aliases.get(r["project"], r["project"])
             if project in profiles:
                 profiles[project]["workspaces"].append({**dict(r), "project": project})
-    return list(profiles.values())
+    return enrich(center, list(profiles.values()))
 
 
 def reassign(center, wid, target, previous):
