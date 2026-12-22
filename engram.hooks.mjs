@@ -48,7 +48,7 @@ async function read(name) {
 }
 
 async function running(auto) {
-  const local = registeredService();
+  const local = await registeredService();
   if (!local) return;
   if (!packaged || local.version === pluginVersion) return local;
   // Never signal a stale PID just because the registration survived an
@@ -56,7 +56,7 @@ async function running(auto) {
   if (local.pid <= 1 || local.pid === process.pid || !auto?.profile ||
       local.profile !== auto.profile || local.port !== auto.port || !await panelReady(local)) return;
   try { process.kill(local.pid, "SIGTERM"); } catch { return; }
-  for (let i = 0; i < 20 && registeredService()?.pid === local.pid; i++)
+  for (let i = 0; i < 20 && (await registeredService())?.pid === local.pid; i++)
     await new Promise(resolve => setTimeout(resolve, 100));
 }
 

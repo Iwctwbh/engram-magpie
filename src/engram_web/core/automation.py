@@ -263,6 +263,9 @@ def reinforce(center, decision, scope, session, quote, metadata):
             return False
     eid = "ev-" + digest(item["memory_id"], session)[:32]
     item["evidence_ids"] = [*item.get("evidence_ids", []), eid]
+    reference = metadata.get("_source_event_id")
+    if reference:
+        item["source_event_ids"] = list(dict.fromkeys([*item.get("source_event_ids", []), reference]))
     confidence = item.get("confidence")
     if isinstance(confidence, (int, float)) and confidence < 0.99:
         item["confidence"] = min(0.99, round(confidence + (1 - confidence) * 0.1, 5))
@@ -278,6 +281,7 @@ def reinforce(center, decision, scope, session, quote, metadata):
         result = submit(center.state.ledger_dir, [
             {"kind": "evidence_upsert", "payload": {
                 "evidence_id": eid, "kind": "user_statement", "locator": locator, "note": quote,
+                **({"source_event_id": reference} if reference else {}),
             }},
             {"kind": "memory_upsert", "payload": item},
         ], actor="engram-center", derived_root=center.state.derived_root)

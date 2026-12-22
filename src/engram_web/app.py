@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from engram import deepdream as deepdream_engine
@@ -173,8 +173,8 @@ def create_app(ledger_dir: Path,
     app.add_api_route("/magpie/session", panel.session, methods=["POST"])
 
     @app.get("/magpie/app/", include_in_schema=False)
-    def panel_shell():
-        return panel.shell(STATIC_DIR)
+    def panel_shell(request: Request):
+        return panel.shell(STATIC_DIR, request.headers.get("x-engram-probe", ""))
 
     app.include_router(settings.router)
 

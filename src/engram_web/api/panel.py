@@ -1,6 +1,7 @@
 """Authenticated API access for the opaque origin of the local Magpie desktop frame."""
 
 import hmac
+import os
 import re
 import secrets
 import time
@@ -22,12 +23,12 @@ CORS = {
 }
 
 
-def shell(static: Path):
+def shell(static: Path, challenge: str = ""):
     index = static / "index.html"
     if not index.is_file():
         return HTMLResponse("请先构建 Engram Web 前端", status_code=503)
     html = index.read_text("utf8").replace("engram · server-web", "Engram · 记忆中心")
-    return HTMLResponse(
+    response = HTMLResponse(
         html,
         headers={
             "Cache-Control": "no-store",
@@ -35,6 +36,11 @@ def shell(static: Path):
             "Content-Security-Policy": "default-src 'none'; script-src 'self' http://127.0.0.1:*; style-src 'self' 'unsafe-inline' http://127.0.0.1:*; img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:*; base-uri 'none'; form-action 'none'",
         },
     )
+    if re.fullmatch(r"[0-9a-f]{32}", challenge):
+        token = os.getenv("ENGRAM_BRIDGE_TOKEN", "")
+        if len(token) >= 24:
+            response.headers["x-engram-proof"] = sign(token, f"engram-service-v1:{os.getpid()}:{challenge}")
+    return response
 
 
 def denied():

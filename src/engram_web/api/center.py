@@ -7,12 +7,20 @@ import re
 import time
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from engram.paths import atomic_write_text
 
-from ..core import activity, automation, gateway_evidence, projects, routing
+from ..core import (
+    activity,
+    automation,
+    gateway_evidence,
+    journal,
+    projects,
+    reclassification,
+    routing,
+)
 from ..core.center import Options, digest, sensitive
 from ._deps import same_origin
 
@@ -22,7 +30,7 @@ Scope = r"^[\w.-]+(?:/[\w.-]+)*$"
 
 class Note(BaseModel):
     text: str = Field(min_length=1, max_length=1500)
-    scope: str = Field(default="global", pattern=Scope, max_length=160)
+    scope: str = Field(default="global", pattern=Scope, max_length=256)
 
 
 class Event(BaseModel):
@@ -197,8 +205,9 @@ def overview(
             (since,),
         ).fetchone()[0]
     for row in rows:
-        if row["scope"] in groups:
-            row["projectScope"] = groups[row["scope"]]
+        grouped = routing.display_group(row["scope"] or "", groups)
+        if grouped and grouped != row["scope"]:
+            row["projectScope"] = grouped
     return {
         "syncTarget": c.sync_target(),
         "space": getattr(state, "user_name", ""),
@@ -206,7 +215,7 @@ def overview(
         "syncTime": c.get("sync_time"),
         "syncStatus": c.get("sync_status"),
         "options": options,
-        "scopes": sorted({groups.get(s, s) for s in scopes}),
+        "scopes": sorted({routing.display_group(s, groups) for s in scopes if s}),
         "rows": [dict(r) for r in rows[:30]],
         "more": len(rows) > 30,
         "created": created,
@@ -253,6 +262,39 @@ class ProjectSplit(BaseModel):
 @router.get("/projects")
 def project_directory(request: Request):
     return routing.directory(request.app.state.center)
+
+
+class ClassificationRequest(BaseModel):
+    action: Literal["start", "pause", "resume", "cancel"]
+    confirmed: bool = Field(default=False, strict=True)
+    extended: bool = Field(default=False, strict=True)
+    expected: str = Field(default="", max_length=64)
+
+
+@router.get("/classification")
+def classification_status(request: Request, extended: bool = False):
+    return reclassification.status(request.app.state.center, extended)
+
+
+@router.post("/classification")
+def classify_global(request: Request, change: ClassificationRequest):
+    try:
+        return reclassification.control(request.app.state.center, **change.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+class RecoveryRequest(BaseModel):
+    confirmed: bool = Field(default=False, strict=True)
+    expected: str = Field(default="", max_length=64)
+
+
+@router.post("/journal/recover")
+def recover_turns(request: Request, change: RecoveryRequest):
+    try:
+        return journal.recover(request.app.state.center, **change.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.post("/projects/bind")
@@ -351,7 +393,7 @@ def review(request: Request, mid: str, action: Literal["accept", "reject", "rest
 def search(request: Request, event: Event, scope: str = "", group_projects: bool = False):
     c = request.app.state.center
     selected = None
-    if group_projects and scope.startswith(routing.PROJECT):
+    if group_projects and routing.project_part(scope):
         routing.restore(c)
         with c.db() as db:
             selected = routing.members(scope, routing.grouped_scopes(db, c.options()))
@@ -382,15 +424,17 @@ def bridge_scope(c, event: Event):
 
 
 @router.post("/gateway/{operation}")
-def gateway(request: Request, event: Event, operation: Literal["recall", "capture", "evidence"]):
+def gateway(request: Request, event: Event, operation: Literal["recall", "capture", "evidence"],
+            background: BackgroundTasks):
     if not event.key:
         raise HTTPException(403, "缺少网关 Key ID")
-    return bridge(request, event.model_copy(update={"gateway": True}), operation)
+    return bridge(request, event.model_copy(update={"gateway": True}), operation, background)
 
 
 @router.post("/bridge/{operation}")
 def bridge(
-    request: Request, event: Event, operation: Literal["recall", "capture", "evidence", "search", "suggest"]
+    request: Request, event: Event, operation: Literal["recall", "capture", "evidence", "search", "suggest"],
+    background: BackgroundTasks,
 ):
     token = os.getenv("ENGRAM_BRIDGE_TOKEN", "")
     if len(token) < 24 or not hmac.compare_digest(
@@ -421,6 +465,8 @@ def bridge(
         return gateway_evidence.stage(c, event, scope)
     if operation == "capture":
         capture_state, source = gateway_evidence.capture(c, event, scope)
+        if capture_state == "queued" and c.options().learn:
+            background.add_task(journal.drain, c)
         track(capture_state)
         state.search_bus.publish({
             "layer": "gateway", "operation": "capture", "mode": "capture",
@@ -460,7 +506,7 @@ def bridge(
 
 class ImportBatch(BaseModel):
     raw: str = Field(min_length=1, max_length=5000000)
-    scope: str = Field(default="global", pattern=Scope, max_length=160)
+    scope: str = Field(default="global", pattern=Scope, max_length=256)
     selected: list[int] | None = Field(default=None, max_length=500)
     fingerprint: str = ""
 

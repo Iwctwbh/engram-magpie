@@ -71,18 +71,29 @@ def append_lock(ledger_dir: Path, timeout: float = LOCK_TIMEOUT_S):
         yield
 
 
+class StaleProjectionError(ValueError):
+    """A conditional write was based on a generation that has since changed."""
+
+
 def append_events(ledger_dir: Path, events: list[dict],
                   now: datetime | None = None,
                   external_parents: frozenset[str] | set[str] = frozenset(),
                   idempotent: bool = False,
                   atomic_batch: bool = False,
-                  outcome: dict | None = None
+                  outcome: dict | None = None,
+                  expected_fingerprint: str | None = None,
+                  locations: dict | None = None
                   ) -> list[Path]:
     """Append a preflight-validated batch (PLAN P0-A; review §5.5, 方案 A).
 
     Optional ``outcome`` receives actual ``appended``/``duplicate`` IDs from
     the locked writer decision, excluding protocol markers, after durable
     success. Existing callers still receive the touched paths.
+
+    An optional expected_fingerprint protects decisions based on a snapshot
+    from concurrent writers. Compare under the append lock, before preflight.
+    If requested, locations maps newly written IDs to (chunk, byte offset)
+    after fsync, for point reads without a full projection rebuild.
 
     Contract, honestly stated:
     - every event passes the shared envelope + payload rulebook and a full
@@ -168,19 +179,29 @@ def append_events(ledger_dir: Path, events: list[dict],
             # the next batch — the orphans are invisible by protocol
             from .domain.ordering import committed_events
             heads = heads_from_events(committed_events(existing)[0])
+        if expected_fingerprint is not None:
+            from .projection.digest import ledger_fingerprint
+
+            current = cp["ledger_fingerprint"] if proof is not None else ledger_fingerprint(
+                committed_events(existing)[0])
+            if current != expected_fingerprint:
+                raise StaleProjectionError("Ledger changed while preparing append")
         known_content: dict[str, tuple[str, str]] | None = None
         if idempotent:
             # kind + canonical payload is the retry-identity comparison:
             # ts and parents legitimately differ between retries, so the
             # envelope hash cannot be (T13)
-            if existing is None:
-                existing = list(scan_events(ledger_dir))
             # content comparison ignores the batch_id writer tag (a retry
             # gets a fresh tag; the business content is what identifies it)
             from .domain.ordering import committed_events
+            wanted_ids = {e["id"] for e in events if isinstance(e.get("id"), str)}
+            # The committed JSONL is authoritative even on the checkpoint
+            # path. Only canonicalize payloads that could match this retry.
+            if existing is None:
+                existing = list(scan_events(ledger_dir))
             known_content = {
                 ev["id"]: (ev["kind"], payload_content_json(ev["payload"]))
-                for ev in committed_events(existing)[0]}
+                for ev in committed_events(existing)[0] if ev["id"] in wanted_ids}
         skipped: list[str] = []
         prepared: list[dict] = []
         last_id: str | None = None    # batch events chain one-by-one
@@ -328,13 +349,22 @@ def append_events(ledger_dir: Path, events: list[dict],
                 line_count = _chunk_lines(chunk)
 
         touched: list[Path] = []
+        written = {}
+        sequence = iter(prepared)
         for path, lines in plan:
             with path.open("a", encoding="utf-8", newline="\n") as fh:
+                if locations is not None:
+                    offset = fh.tell()
+                    for line in lines:
+                        written[next(sequence)["id"]] = (path.name, offset)
+                        offset += len(line.encode("utf-8")) + 1
                 fh.write("".join(line + "\n" for line in lines))
                 fh.flush()
                 os.fsync(fh.fileno())
             touched.append(path)
 
+        if locations is not None:
+            locations.update(written)
         if outcome is not None:
             outcome.update(
                 appended=[ev["id"] for ev in prepared

@@ -8,12 +8,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from engram.domain.ordering import topo_sort
+from engram.domain.times import normalize_ts
 from engram.ledger import append_lock
 from engram.paths import atomic_write_text, byte_lock, outbox_root
 from engram.verify import verify_deterministic, verify_ledger
 
 REF = "refs/heads/engram-ledger-v1"
-FILE = "ledger/events.jsonl"
+SHARD = re.compile(r"ledger/(?:events|[0-9]{4}-(?:0[1-9]|1[0-2])(?:-[0-9]{3,})?)\.jsonl")
 
 
 class SyncError(ValueError):
@@ -45,10 +47,26 @@ def checked(path):
 
 
 def encode(events):
+    # Different local append orders, rollover and sync chunks must produce
+    # identical monthly files for the same validated set of events.
     return "".join(
         json.dumps(e, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
-        for e in events
+        for e in topo_sort(list(events))
     )
+
+
+def monthly(raw):
+    """Both Git transports publish exactly the same committed event bytes by UTC month."""
+    chunks = {}
+    for line in raw.splitlines(keepends=True):
+        try:
+            month = normalize_ts(json.loads(line)["ts"])[:7]
+            if not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", month):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise SyncError("事件时间无效，无法按月分片") from None
+        chunks.setdefault(month, bytearray()).extend(line)
+    return {f"ledger/{month}.jsonl": bytes(chunks[month]) for month in sorted(chunks)}
 
 
 def sync(ledger, repo):
@@ -161,11 +179,16 @@ def _exchange(ledger, remote, root, tmp):
                     return {"pulled": 0, "pushed": 0}
         git("fetch", "--no-tags", "--depth=1", remote, REF)
         previous = git("rev-parse", "FETCH_HEAD").decode().strip()
-        if git("ls-tree", "-r", "--name-only", previous).splitlines() != [FILE.encode()]:
-            raise SyncError("专用分支包含其他文件，停止同步")
+        lines = git("ls-tree", "-r", previous).decode().splitlines()
+        if not lines:
+            raise SyncError("专用分支内容为空，停止同步")
         incoming = tmp / "incoming"
         incoming.mkdir()
-        (incoming / "events.jsonl").write_bytes(git("show", previous + ":" + FILE))
+        for line in lines:
+            info, _, path = line.partition("\t")
+            if not SHARD.fullmatch(path) or not info.startswith("100644 blob "):
+                raise SyncError("专用分支包含其他文件，停止同步")
+            (incoming / Path(path).name).write_bytes(git("show", previous + ":" + path))
         received = checked(incoming)
     with append_lock(ledger):
         local = checked(ledger)
@@ -194,8 +217,11 @@ def _exchange(ledger, remote, root, tmp):
             atomic_write_text(path, patch)
             local_stamp = _content_stamp(ledger)
     if pushed:
-        blob = git("hash-object", "-w", "--stdin", data=raw.encode()).strip()
-        tree = git("mktree", data=b"100644 blob " + blob + b"\tevents.jsonl\n").strip()
+        entries = []
+        for path, content in monthly(raw.encode()).items():
+            blob = git("hash-object", "-w", "--stdin", data=content).strip()
+            entries.append(b"100644 blob " + blob + b"\t" + Path(path).name.encode() + b"\n")
+        tree = git("mktree", data=b"".join(entries)).strip()
         top = git("mktree", data=b"040000 tree " + tree + b"\tledger\n").decode().strip()
         parents = ["-p", previous] if previous else []
         commit = (

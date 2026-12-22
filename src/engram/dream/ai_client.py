@@ -115,6 +115,7 @@ def configured(data):
         "model": model,
         "model_version": model_version,
         "connection_id": connection_id or "",
+        **({"magpie_internal": True} if connection_id == "magpie" else {}),
         "generation": _config_generation({**data, **connection}),
     }
 

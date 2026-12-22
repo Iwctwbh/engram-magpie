@@ -120,6 +120,16 @@ def drill(snap, memory_id: str, ledger_dir: Path) -> dict | None:
         f" WHERE event_id IN (SELECT event_id FROM memory_event_subjects"
         f" WHERE memory_id IN ({marks})) ORDER BY chunk, line",
         tuple(sorted(wanted))).fetchall()
+    # Gateway turn text belongs to the audit trail, never to the recallable text.
+    # Resolve explicit source ids only, never search the entire conversation by substring.
+    sources = {eid for ev in touching if ev["kind"] == "memory_upsert"
+               and isinstance(ev["payload"].get("source_event_ids"), list)
+               for eid in ev["payload"]["source_event_ids"] if isinstance(eid, str)}
+    if sources:
+        loc_rows.extend(snap.conn.execute("""
+            SELECT l.event_id,l.chunk,l.line,l.byte_offset FROM ledger_locations l
+            JOIN memory_events e USING(event_id) WHERE e.kind='session_note' AND e.actor='engram-capture'
+            AND e.event_id IN (SELECT value FROM json_each(?))""", (json.dumps(sorted(sources)),)).fetchall())
     per_chunk: dict[str, list] = {}
     for ev_id, chunk, line, offset in loc_rows:
         per_chunk.setdefault(chunk, []).append((ev_id, line, offset))
@@ -148,7 +158,7 @@ def drill(snap, memory_id: str, ledger_dir: Path) -> dict | None:
                 rel_ids = {m for (m,) in subj} - hit_ids
                 lines.append({"n": line, "event_id": ev_id, "kind": ev_kind,
                               "raw": raw,
-                              "hit": bool(hit_ids), "related": bool(rel_ids)})
+                              "hit": bool(hit_ids) or ev_id in sources, "related": bool(rel_ids)})
         chunks.append({"file": chunk, "total_lines": counts.get(chunk, 0),
                        "lines": lines})
 

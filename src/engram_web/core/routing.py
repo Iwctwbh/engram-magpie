@@ -1,4 +1,4 @@
-"""Per-ledger project identities and the three gateway memory layers.
+"""Per-ledger project identities and the four gateway memory layers.
 
 The model classifies observations in the existing background extraction call.
 It can choose an index from a small, server-built catalogue. Neither a model
@@ -13,12 +13,16 @@ import re
 import time
 import unicodedata
 
+from engram.domain.events import make_event_id
+from engram.ledger import append_events, utc_now_iso
+
 from . import projects
 from .activity import record
 
 PERSONAL = "global"
 PROJECT = "projects/"
 DEVICE = "devices/"
+LINK_SCHEMA = "engram.project/1"
 _ID = re.compile(r"[a-zA-Z0-9_一-鿿][\w.-]{0,99}")
 _GENERIC = {
     "", "git", "github", "gitlab", "repos", "repositories", "projects", "project", "code",
@@ -27,12 +31,22 @@ _GENERIC = {
     "项目", "工作区", "桌面", "开发", "代码", "本机", "global", "default", "unknown",
 }
 
+RESTRICTED_PROMPT = """
+This project is access-restricted. Add "layer" to each fact: "project" for shared project
+knowledge, "device_project" for local paths, ports, setup or settings of this checkout.
+Do not supply a route, a project name, a device identifier or any personal-global facts.
+"""
+
 PROMPT = """
 When routing is present, extend the JSON above with "layer" on EACH fact and a top-level "route".
 For example {"facts":[{"text":"...","quote":"...","layer":"project"}],"route":{"action":"unknown"}}.
 "personal" for durable preferences or personal facts that apply across the user's projects,
 "project" for repository knowledge, project-specific decisions and workflows,
-"device" for this caller's machine, local tools, mounts, deployment paths or environment.
+"device" for the caller's machine-wide tools, mounts or environment across projects,
+"device_project" for this specific project's local checkout, working copy, local port,
+machine-specific project credentials policy, deployment path or build settings.
+Example: "On this laptop, Orchid is deployed in the staging directory" is device_project,
+not project or device. Never copy a secret. Omit device_project if device_known is false.
 A mention of another server is not evidence that it is this device. Never turn a project
 decision into a general preference. Do not infer a machine from the model or the agent.
 If a device is unknown, omit facts that require identifying the caller's device.
@@ -72,6 +86,26 @@ def device_scope(meta):
     if _ID.fullmatch(machine):
         return DEVICE + machine
     return DEVICE + "id-" + _hash(machine)[:32]
+
+
+def intersection(machine, project_scope):
+    if machine and project_scope.startswith(PROJECT):
+        return f"{machine}/{project_scope}"
+    return ""
+
+
+def project_part(scope):
+    """Get the project side of a plain or device-specific scope."""
+    if scope.startswith(DEVICE):
+        scope = scope.split("/", 2)[-1]
+    return scope if scope.startswith(PROJECT) else ""
+
+
+def display_group(scope, groups):
+    project = project_part(scope)
+    if project in groups:
+        return scope.removesuffix(project) + groups[project]
+    return scope
 
 
 def _generic(meta):
@@ -145,10 +179,102 @@ def _mentioned(value, texts):
 def _ledger_projects(center, *, active=False):
     """Names only. Old ledgers may have project scopes with no local directory entry."""
     with center.state.snapshots.lease() as snap:
-        return {scope[len(PROJECT):] for scope, in snap.conn.execute(
-            "SELECT DISTINCT scope FROM memory_nodes WHERE scope GLOB 'projects/*'"
+        return {project_part(scope).removeprefix(PROJECT) for scope, in snap.conn.execute(
+            "SELECT DISTINCT scope FROM memory_nodes WHERE (scope GLOB 'projects/*' "
+            "OR scope GLOB 'devices/*/projects/*')"
             + (" AND status='active'" if active else "")
         )}
+
+
+def _save(center, db, action, project, *, wid="", alias="", source=None):
+    """Journal the validated delta before the local directory transaction commits."""
+    payload = {"schema_version": LINK_SCHEMA, "action": action, "project": project}
+    if alias:
+        payload["alias"] = alias
+    if wid:
+        payload["link"] = dict(db.execute("SELECT * FROM project_links WHERE id=?", (wid,)).fetchone())
+    payload["profiles"] = [
+        {**dict(r), "anchors": json.loads(r["anchors"])}
+        for r in db.execute("SELECT * FROM project_profiles WHERE project IN (?,?) ORDER BY project",
+                            (project, alias))
+    ]
+    if source and source.get("_source_event_id"):
+        payload["source_event_id"] = source["_source_event_id"]
+    event = {"id": make_event_id("project_link"), "kind": "project_link", "ts": utc_now_iso(),
+             "actor": "engram-routing", "parents": None, "payload": payload}
+    append_events(center.state.ledger_dir, [event])
+    db.execute("INSERT OR REPLACE INTO settings VALUES('last_route_event',?)", (event["id"],))
+
+
+def _replay_link(db, data):
+    """Only accept this version's bounded, ledger-local routing records."""
+    from .center import sensitive
+
+    if not isinstance(data, dict) or data.get("schema_version") != LINK_SCHEMA:
+        return
+    project, action, alias = data.get("project"), data.get("action"), data.get("alias", "")
+    if not isinstance(project, str) or not _ID.fullmatch(project) or not _safe(project, 100):
+        return
+    if action not in ("create", "match", "keep", "fixed", "reset", "merge", "separate"):
+        return
+    if not isinstance(alias, str) or bool(alias) != (action in ("merge", "separate")):
+        return
+    if alias and (not _ID.fullmatch(alias) or alias == project or not _safe(alias, 100)):
+        return
+    profiles = data.get("profiles")
+    if not isinstance(profiles, list) or len(profiles) > 2:
+        return
+    for profile in profiles:
+        if not isinstance(profile, dict) or not profile.get("project") or profile["project"] not in (project, alias):
+            continue
+        summary, anchors = profile.get("summary"), profile.get("anchors")
+        if (not isinstance(summary, str) or (summary and not _safe(summary, 120))
+                or not isinstance(anchors, list) or len(anchors) > 6
+                or not all(_valid_tag(a) for a in anchors) or type(profile.get("updated")) is not int
+                or not 0 <= profile["updated"] <= time.time() + 86400):
+            continue
+        db.execute("INSERT OR REPLACE INTO project_profiles VALUES(?,?,?,?)",
+                   (profile["project"], summary, json.dumps(anchors, ensure_ascii=False), profile["updated"]))
+    if action == "merge":
+        if (not db.execute("SELECT 1 FROM project_aliases WHERE alias=? OR project=?",
+                           (project, alias)).fetchone()
+                and db.execute("SELECT count(*) FROM project_aliases WHERE project=?", (project,)).fetchone()[0] < 64):
+            db.execute("INSERT OR REPLACE INTO project_aliases VALUES(?,?,0)", (alias, project))
+        return
+    if action == "separate":
+        db.execute("DELETE FROM project_aliases WHERE alias=? AND project=?", (alias, project))
+        db.execute("UPDATE project_links SET mode='fixed',score=NULL WHERE project=? AND mode='ai'", (alias,))
+        return
+    link = data.get("link")
+    if not isinstance(link, dict):
+        return
+    wid, mode, target = link.get("id"), link.get("mode"), link.get("project")
+    workspace, device = link.get("workspace"), link.get("device")
+    updated, score = link.get("updated"), link.get("score")
+    if (not isinstance(wid, str) or not re.fullmatch(r"[0-9a-f]{64}", wid)
+            or mode not in ("ai", "fixed", "reset", "session")
+            or (action in ("reset", "fixed") and action != mode)
+            or (action not in ("reset", "fixed") and mode not in ("ai", "session"))
+            or not isinstance(target, str) or (target and (not _ID.fullmatch(target) or not _safe(target, 100)))
+            or (not target) != (mode == "reset")
+            or not isinstance(workspace, str) or not 0 < len(workspace) <= 1200
+            or not isinstance(device, str) or len(device) > 240
+            or not (workspace + device).isprintable() or sensitive(workspace + " " + device)
+            or "://" in workspace or "@" in workspace
+            or type(updated) is not int or not 0 <= updated <= time.time() + 86400
+            or (score is not None and (type(score) not in (float, int) or not 0 <= score <= 1))):
+        return
+    if mode == "session" and updated < time.time() - 1800:
+        return
+    if target and project != target and not db.execute(
+            "SELECT 1 FROM project_aliases WHERE alias=? AND project=?", (target, project)).fetchone():
+        return
+    if mode != "session" and device and wid != workspace_id({
+            "device": device, "workspace": workspace,
+            "workspace_name": workspace.replace("\\", "/").rstrip("/").split("/")[-1][:160]}):
+        return
+    db.execute("INSERT OR REPLACE INTO project_links VALUES(?,?,?,?,?,?,?)",
+               (wid, workspace, device, target, mode, score, updated))
 
 
 def restore(center):
@@ -158,14 +284,22 @@ def restore(center):
     with center.lock:
         if center._routes_loaded:
             return
+        last = center.get("last_route_event")
+        if last:
+            with center.state.snapshots.lease() as snap:
+                stale = not snap.conn.execute("SELECT 1 FROM memory_events WHERE event_id=?", (last,)).fetchone()
+            if stale:
+                center.state.snapshots.refresh()
         with center.state.snapshots.lease() as snap:
+            bindings = snap.conn.execute("""SELECT payload_json FROM memory_events
+                WHERE kind='project_link' AND actor='engram-routing' ORDER BY rowid""").fetchall()
             rows = snap.conn.execute("""
                 SELECT scope,json_extract(payload_json,'$.gateway_context') FROM memory_nodes
-                WHERE scope LIKE 'projects/%' AND status='active'
+                WHERE (scope GLOB 'projects/*' OR scope GLOB 'devices/*/projects/*') AND status='active'
                   AND json_extract(payload_json,'$.gateway_context.routing')='ai'
                 ORDER BY sequence DESC LIMIT 4096
             """).fetchall()
-        if rows:
+        if bindings or rows:
             with center.db() as db:
                 for scope, raw in rows:
                     if not isinstance(raw, str):
@@ -178,7 +312,7 @@ def restore(center):
                         continue
                     project = source.get("project")
                     if (not isinstance(project, str) or not _ID.fullmatch(project)
-                            or PROJECT + project != scope or not _safe(project, 100)
+                            or PROJECT + project != project_part(scope) or not _safe(project, 100)
                             or not isinstance(source.get("workspace"), str)
                             or not isinstance(source.get("workspace_name"), str)
                             or not isinstance(source.get("device"), str) or _generic(source)
@@ -191,6 +325,8 @@ def restore(center):
                                (wid, source["workspace"], source["device"], project, "ai", None, 0))
                     db.execute("INSERT OR IGNORE INTO project_profiles VALUES(?,?,?,?)",
                                (project, "", "[]", 0))
+                for raw, in bindings:
+                    _replay_link(db, json.loads(raw))
         center._routes_loaded = True
 
 
@@ -214,7 +350,11 @@ def grouped_scopes(db, opt):
 
 
 def members(scope, groups):
-    return [scope, *(s for s, target in groups.items() if target == scope)]
+    project = project_part(scope)
+    if not project:
+        return [scope]
+    prefix = scope.removesuffix(project)
+    return [scope, *(prefix + s for s, target in groups.items() if target == project)]
 
 
 def lookup(center, opt, meta):
@@ -267,10 +407,13 @@ def queued_scope(center, opt, scope, meta):
 
 def layers(center, opt, scope, meta):
     """Return exact scopes only, always inside the authenticated user's ledger."""
-    if (not standard() or (scope != PERSONAL and not scope.startswith(PROJECT))
-            or (scope.startswith(PROJECT) and scope.removeprefix(PROJECT) in restricted(opt))):
+    if not standard() or (scope != PERSONAL and not scope.startswith(PROJECT)):
         return [scope]
-    selected = [scope, PERSONAL, device_scope(meta)]
+    machine = device_scope(meta)
+    if scope.startswith(PROJECT) and scope.removeprefix(PROJECT) in restricted(opt):
+        return [scope, intersection(machine, scope)] if machine else [scope]
+    restore(center)
+    selected = [scope, PERSONAL, machine]
     wid = workspace_id(meta)
     pending = [provisional(wid)] if wid else []
     if scope.startswith(PROJECT):
@@ -285,6 +428,13 @@ def layers(center, opt, scope, meta):
                 f"SELECT id FROM project_links WHERE project IN ({marks}) AND mode IN ('ai','fixed') "
                 "ORDER BY updated DESC LIMIT 128", names,
             ))
+    blocked = {PROJECT + p for p in restricted(opt)}
+    if machine:
+        selected.extend(intersection(machine, s) for s in list(selected) if s.startswith(PROJECT))
+    if pending:
+        pending = list(dict.fromkeys(p for p in pending if p not in blocked))
+        if machine:
+            pending += [intersection(machine, p) for p in pending]
     if pending:
         marks = ",".join("?" for _ in pending)
         with center.state.snapshots.lease() as snap:
@@ -292,8 +442,7 @@ def layers(center, opt, scope, meta):
                 f"SELECT DISTINCT scope FROM memory_nodes WHERE status='active' AND scope IN ({marks})",
                 pending,
             ))
-    blocked = {PROJECT + p for p in restricted(opt)}
-    return list(dict.fromkeys(s for s in selected if s and (s == scope or s not in blocked)))
+    return list(dict.fromkeys(s for s in selected if s and project_part(s) not in blocked))
 
 
 def catalogue(center, opt, meta, message, evidence):
@@ -428,7 +577,9 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
         if current:
             if action == "merge":
                 joined = _merge(db, opt, plan, proposal, anchors, meta, confidence)
-                if not joined:
+                if joined:
+                    _save(center, db, "merge", joined, alias=current, source=meta)
+                else:
                     record(db, "route", "defer", "共同标识不足或存在指定规则，保留两个项目",
                            PROJECT + current, meta=meta, score=confidence)
                 return joined or current
@@ -470,6 +621,9 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
         db.execute("INSERT OR REPLACE INTO project_links VALUES(?,?,?,?,?,?,?)",
                    (wid, meta["workspace"], meta.get("device", ""),
                     link["project"] if current else project, mode, confidence, now))
+        if (not current or not profile or profile["summary"] != summary
+                or previous != identifiers or mode == "session"):
+            _save(center, db, action, project, wid=wid, source=meta)
         if not current or (profile and profile["summary"] != summary):
             reason = {"create": "识别新项目", "match": "关联到已有项目", "keep": "更新项目摘要"}[action]
             if mode == "session":
@@ -495,6 +649,11 @@ def directory(center):
         for r in opt.routes:
             if not r.keys:
                 profiles.setdefault(r.project, {"project": r.project, "summary": "", "workspaces": [], "aliases": []})
+        # A historical classification may identify a project without proving
+        # a workspace binding. Show its name to the owner without claiming a path.
+        for name in sorted(_ledger_projects(center, active=True) - blocked - aliases.keys()):
+            if _ID.fullmatch(name) and _safe(name, 100) and not name.casefold().startswith("ws-"):
+                profiles.setdefault(name, {"project": name, "summary": "", "workspaces": [], "aliases": []})
         for r in db.execute("""SELECT * FROM project_links WHERE mode!='session' OR updated>=?
                                ORDER BY updated DESC""", (time.time() - 1800,)):
             project = aliases.get(r["project"], r["project"])
@@ -519,6 +678,7 @@ def reassign(center, wid, target, previous):
             # immutable historical events on the next restart.
             db.execute("UPDATE project_links SET project=?,mode=?,score=NULL,updated=? WHERE id=?",
                        (target, "fixed" if target else "reset", int(time.time()), wid))
+            _save(center, db, "fixed" if target else "reset", target or previous, wid=wid)
             record(db, "route", "fixed" if target else "reset",
                    "已指定项目" if target else "已解除绑定，等待下次自动识别",
                    PROJECT + (target or previous), meta=dict(link))
@@ -534,6 +694,7 @@ def separate(center, alias, previous):
         # Leave original workspace associations in place and protect them
         # against an immediate repeat of the same automatic merge.
         db.execute("UPDATE project_links SET mode='fixed',score=NULL WHERE project=? AND mode='ai'", (alias,))
+        _save(center, db, "separate", previous, alias=alias)
         record(db, "route", "separate", f"已从 {previous} 分离 {alias}", PROJECT + alias)
         center._learning_epoch += 1
 
@@ -541,18 +702,26 @@ def separate(center, alias, previous):
 def destination(opt, scope, meta, plan, project, layer, *, tool=False):
     """One server-chosen write destination per observation. Never widen a restricted route."""
     if plan is None:
+        if standard() and scope.startswith(PROJECT) and meta.get("gateway_key_id"):
+            if layer in ("device", "device_project", "project_device"):
+                return intersection(device_scope(meta), scope)
+            if layer not in (None, "project", "personal", "global"):
+                return ""
         return scope
     if layer in ("personal", "global") and not tool:
         return PERSONAL
     if layer == "device":
         return device_scope(meta)
-    if layer not in (None, "project", "personal", "global"):
+    local_project = layer in ("device_project", "project_device")
+    if not local_project and layer not in (None, "project", "personal", "global"):
         return ""
     if project and project not in restricted(opt):
-        return PROJECT + project
+        return intersection(device_scope(meta), PROJECT + project) if local_project else PROJECT + project
     if layer is None and not meta.get("workspace") and not tool:
         return scope  # Legacy callers without project context.
     # An older extractor may omit the layer. A workspace-specific fact
     # (especially a tool result) must not silently become personal-global.
     tentative = provisional(workspace_id(meta))
-    return tentative if tentative.removeprefix(PROJECT) not in restricted(opt) else ""
+    if tentative.removeprefix(PROJECT) in restricted(opt):
+        return ""
+    return intersection(device_scope(meta), tentative) if local_project else tentative

@@ -24,6 +24,9 @@ def clean(value, limit):
         return ""
     if any(marker in value for marker in ("[engram-context]", "[engram-internal]", "data:image/")):
         return ""
+    if value.lstrip().startswith(("# AGENTS.md", "<environment_context>", "<permissions instructions>",
+                                 "<system-reminder>", "<developer_instructions>")):
+        return ""
     return value.strip()[:limit]
 
 

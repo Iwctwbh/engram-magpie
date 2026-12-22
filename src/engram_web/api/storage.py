@@ -87,15 +87,20 @@ def alerts(request: Request):
 
 
 @router.get("")
-def info(request: Request):
+def info(request: Request, refresh: bool = False):
     state = request.app.state
     c = state.center
     opt = c.options()
     ledger = Path(state.ledger_dir)
+    if refresh:
+        state.snapshots.refresh()
     with state.snapshots.lease() as snap:
         count = snap.conn.execute(
             "SELECT count(*) FROM memory_nodes WHERE status='active'"
         ).fetchone()[0]
+        # Storage includes batch markers, just like the fingerprint and ZIP.
+        # The graph's activity counter intentionally omits those markers.
+        event_count = snap.conn.execute("SELECT count(*) FROM memory_events").fetchone()[0]
     sizes = []
     for root in (ledger, outbox_root(ledger), state.derived_root):
         try:
@@ -107,6 +112,8 @@ def info(request: Request):
         "default": str(default_ledger()),
         "sizes": sizes,
         "count": count,
+        "eventCount": event_count,
+        "ledgerFingerprint": snap.fingerprint,
         "managed": hasattr(state, "switch_ledger"),
         "first": getattr(state, "first_run", False),
         "authorized": cloud.secret_path().is_file(),
@@ -133,16 +140,21 @@ def backup(ledger):
         raise ValueError("备份必须放在账本目录外")
     target = root / f"engram-ledger-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}.zip"
     with append_lock(ledger):
-        ledger_sync.checked(ledger)
-        with target.open("xb") as f:
-            try:
-                with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
-                    for p in ledger.glob("*.jsonl"):
-                        z.write(p, "ledger/" + p.name)
-            except Exception:
-                f.close()
-                target.unlink(missing_ok=True)
-                raise
+        events = ledger_sync.checked(ledger)
+    # A point-in-time export uses the same monthly layout as both sync
+    # transports. Compression never blocks new appends to the original files.
+    shards = ledger_sync.monthly(ledger_sync.encode(events.values()).encode())
+    with target.open("xb") as f:
+        try:
+            with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+                if not shards:
+                    z.mkdir("ledger/")
+                for name, content in shards.items():
+                    z.writestr(name, content)
+        except Exception:
+            f.close()
+            target.unlink(missing_ok=True)
+            raise
     return {"message": f"已导出 {target}"}
 
 
@@ -247,7 +259,7 @@ def update(request: Request, cmd: Command):
                         if cmd.branch != cloud.BRANCH:
                             raise ValueError("仅允许恢复当前用户专用分支")
                         result = cloud.exchange(s.ledger_dir, cmd.repo, restore=cmd.branch)
-                        s.snapshots.refresh()
+                        c.ledger_imported()
                         return {"message": f"已恢复 {result['pulled']} 条事件，未开启自动同步"}
                     if not hasattr(s, "switch_ledger"):
                         raise ValueError("请在桌面插件中恢复")
@@ -266,7 +278,7 @@ def update(request: Request, cmd: Command):
                     result = cloud.exchange(ledger, cmd.repo, restore=cmd.branch)
                     if ledger != s.ledger_dir:
                         return switch(s, ledger)
-                    s.snapshots.refresh()
+                    c.ledger_imported()
                     s.finish_setup()
                     return {"message": f"已恢复 {result['pulled']} 条事件，未开启自动同步"}
                 cloud.private(cmd.repo)

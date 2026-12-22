@@ -264,13 +264,18 @@ def private(repo):
     return "/repos/" + repo + "/git"
 
 
-def remote_events(root, branch, *, required):
+def _head(root, branch, *, required):
     ref = api(root + "/ref/heads/" + branch, missing=True)
     if not ref:
         if required:
             raise ls.SyncError("未找到所选分支，请核对仓库")
-        return None, {}
-    head = ref["object"]["sha"]
+        return None
+    return ref["object"]["sha"]
+
+
+def remote_events(root, branch, head, reusable):
+    if not head:
+        return {}
     tree = api(root + "/trees/" + head + "?recursive=1")
     if tree.get("truncated"):
         raise ls.SyncError("远端文件列表不完整，已停止")
@@ -292,28 +297,23 @@ def remote_events(root, branch, *, required):
             if len(raw) != f["size"]:
                 raise ls.SyncError("远端文件长度不匹配")
             (Path(tmp) / f"{i:08d}.jsonl").write_bytes(raw)
-        return head, ls.checked(Path(tmp))
+            reusable[f["path"], hashlib.sha256(raw).digest()] = f["sha"]
+        return ls.checked(Path(tmp))
 
 
-def write_branch(root, head, raw):
-    chunks = {}
-    for line in raw.splitlines(keepends=True):
-        try:
-            stamp = json.loads(line).get("ts", "")
-            month = stamp[:7]
-            if not re.fullmatch(r"\d{4}-\d{2}", month):
-                raise ValueError
-        except (TypeError, ValueError, json.JSONDecodeError):
-            raise ls.SyncError("事件时间无效，无法按月分片") from None
-        chunks.setdefault(month, bytearray()).extend(line)
+def write_branch(root, head, raw, *, reusable=None):
     entries = []
-    for month in sorted(chunks):
-        blob = api(
-            root + "/blobs",
-            method="POST",
-            body={"content": base64.b64encode(bytes(chunks[month])).decode(), "encoding": "base64"},
-        )
-        entries.append({"path": f"ledger/{month}.jsonl", "mode": "100644", "type": "blob", "sha": blob["sha"]})
+    for path, content in ls.monthly(raw).items():
+        # Reference unchanged months from this very branch. Never copy
+        # arbitrary entries from its tree or reuse blobs from other users.
+        sha = (reusable or {}).get((path, hashlib.sha256(content).digest()))
+        if not sha:
+            sha = api(
+                root + "/blobs",
+                method="POST",
+                body={"content": base64.b64encode(content).decode(), "encoding": "base64"},
+            )["sha"]
+        entries.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
     tree = api(
         root + "/trees",
         method="POST",
@@ -340,6 +340,12 @@ def write_branch(root, head, raw):
             method="POST",
             body={"ref": "refs/heads/" + sync_branch(), "sha": commit["sha"]},
         )
+    return commit["sha"]
+
+
+def _verified_stamp(branch, head, baseline, local_stamp):
+    """A no-change hint only. Any changed input takes the full verification path."""
+    return hashlib.sha256(json.dumps([branch, head, baseline, local_stamp]).encode()).hexdigest()
 
 
 def exchange(ledger, repo, *, restore=None):
@@ -354,15 +360,24 @@ def exchange(ledger, repo, *, restore=None):
     )
     with byte_lock(folder / "sync.lock", 1, busy="sync"):
         root = private(repo)
-        head, remote = remote_events(
-            root, "main" if restore == "main" else sync_branch(), required=bool(restore)
-        )
+        branch = "main" if restore == "main" else sync_branch()
+        head = _head(root, branch, required=bool(restore))
+        cache = base.with_suffix(".rest-stamp")
+        baseline = base.read_text("utf8") if not restore and base.exists() else None
+        if head and baseline is not None and cache.is_file():
+            with append_lock(ledger):
+                stamp = _verified_stamp(branch, head, baseline, ls._content_stamp(ledger))
+            if cache.read_bytes() == stamp.encode("ascii"):
+                return {"pulled": 0, "pushed": 0}
+        reusable = {}
+        remote = remote_events(root, branch, head, reusable)
         with append_lock(ledger):
             local = ls.checked(ledger)
+            local_stamp = ls._content_stamp(ledger)
         if restore and (local or not remote):
             raise ls.SyncError("恢复仅允许空账本且远端须有有效事件")
-        if base.exists() and not restore:
-            for eid, stamp in json.loads(base.read_text("utf8")).items():
+        if baseline is not None:
+            for eid, stamp in json.loads(baseline).items():
                 if any(side.get(eid, {}).get("hash") != stamp for side in (local, remote)):
                     raise ls.SyncError("历史记录缺失或被改写，已停止同步")
         if any(remote[k] != local[k] for k in remote.keys() & local.keys()):
@@ -383,9 +398,13 @@ def exchange(ledger, repo, *, restore=None):
                 if ls.checked(ledger) != local or path.exists():
                     raise ls.SyncError("账本有新写入，请重试")
                 atomic_write_text(path, patch)
+                local_stamp = ls._content_stamp(ledger)
         if pushed and not restore:
             private(repo)
-            write_branch(root, head, raw)
+            head = write_branch(root, head, raw, reusable=reusable)
         if not restore or restore == BRANCH:
-            atomic_write_text(base, json.dumps({k: e["hash"] for k, e in merged.items()}))
+            baseline = json.dumps({k: e["hash"] for k, e in merged.items()})
+            atomic_write_text(base, baseline)
+            if head:
+                atomic_write_text(cache, _verified_stamp(branch, head, baseline, local_stamp))
         return {"pulled": len(added), "pushed": pushed}

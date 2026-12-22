@@ -275,7 +275,7 @@ const errors={
   "proxy-invalid":"代理配置无效，请填写不含账号密码的 HTTP 或 HTTPS 代理地址",
 };
 async function serviceStarted() {
-  const local = registeredService();
+  const local = await registeredService();
   if (local?.version !== pluginVersion || !await panelReady(local)) return false;
   // A host reload during pairing may outlive the original hook monitor.
   reportReady(local.port);

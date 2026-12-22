@@ -13,8 +13,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from engram.domain.ordering import committed_events
 from engram.ledger import iter_ledger_entries
-from engram.projection.digest import ledger_fingerprint
+from engram.projection import checkpoint
 from engram.projection.projector import materialize_events
 from engram.query import scoring
 
@@ -82,6 +83,15 @@ class _SharedConn:
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
         self._lock = threading.Lock()
+        self._changes = conn.total_changes
+
+    def copy_to(self, target):
+        """Copy only a clean, published generation, never mutate a leased connection."""
+        with self._lock:
+            if self._conn.in_transaction or self._conn.total_changes != self._changes:
+                return False
+            self._conn.backup(target)
+            return True
 
     def execute(self, sql, params=()):
         with self._lock:
@@ -261,6 +271,7 @@ class Snapshots:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._snap: Snapshot | None = None
+        self._checkpoint = None
         self._retired: list[Snapshot] = []
         self._closed = False
 
@@ -274,6 +285,36 @@ class Snapshots:
             raise RuntimeError("snapshot manager is closed")
 
     # -- lifecycle ---------------------------------------------------------
+    def _journal_delta(self, conn, previous):
+        """Validate every old byte before incrementally applying new non-memory events.
+
+        A fork, a batch (including an orphan), a rewritten file or an ordinary
+        memory update uses full replay. No checkpoint is loaded from disk.
+        """
+        cp = self._checkpoint
+        if not previous or not cp:
+            return None
+        try:
+            delta, stats = checkpoint.read_delta(self.ledger_dir, cp)
+        except (OSError, ValueError, TypeError):
+            return None
+        if not delta:
+            return previous
+        if any(e["kind"] not in ("session_note", "checkpoint", "project_link")
+               or "batch_id" in e["payload"] for e, *_ in delta):
+            return None
+        # A duplicate in a newly imported, earlier-sorting chunk can
+        # change the canonical point-read location even when its id agrees.
+        if not {e["id"] for e, *_ in delta}.isdisjoint(eid for eid, _ in cp["members"]):
+            return None
+        if not checkpoint.frontier_provable(cp, delta):
+            return None
+        if not previous.conn.copy_to(conn):
+            return None
+        result = checkpoint.apply_delta(conn, cp, delta)
+        result["checkpoint"]["chunks"] = checkpoint.chunk_records(self.ledger_dir, stats)
+        return result
+
     def refresh(self) -> Snapshot:
         # Only one builder may run at once. Without this lock an older build
         # can finish after a newer one and replace the live snapshot.
@@ -282,24 +323,35 @@ class Snapshots:
         with self._refresh_lock:
             with self._lock:
                 self._require_open_locked()
-            # tolerant tail: a mid-write or crash-torn final line is an
-            # uncommitted fragment, never an event (review §5.4/§1.1) — the
-            # web must ride over it without a spurious failure
-            entries = list(iter_ledger_entries(self.ledger_dir,
-                                              tolerate_uncommitted_tail=True))
-            events = [entry[0] for entry in entries]
-            fingerprint = ledger_fingerprint(events)
-            with self._lock:
-                self._require_open_locked()
-                if self._snap and self._snap.fingerprint == fingerprint:
-                    return self._snap
-            # Materialize the events already scanned for the fingerprint.
+                previous = self._snap
             # FastAPI uses threadpool workers, hence check_same_thread=False.
             conn = sqlite3.connect(":memory:", check_same_thread=False)
             published = False
             try:
-                meta = materialize_events(
-                    events, conn, locations=[entry[1:] for entry in entries])
+                result = None
+                if previous:
+                    self.acquire(previous)
+                    try:
+                        result = self._journal_delta(conn, previous)
+                    finally:
+                        self.release(previous)
+                    if result is previous:
+                        with self._lock:
+                            self._require_open_locked()
+                            return previous
+                if result:
+                    meta, cp = result["meta"], result["checkpoint"]
+                else:
+                    # Only complete lines count, including for the captured
+                    # prefix. An incomplete atomic batch disables reuse.
+                    chunks = []
+                    entries = list(iter_ledger_entries(
+                        self.ledger_dir, tolerate_uncommitted_tail=True, captured_chunks=chunks))
+                    events = [entry[0] for entry in entries]
+                    meta = materialize_events(
+                        events, conn, locations=[entry[1:] for entry in entries])
+                    cp = (None if committed_events(events)[1] else
+                          checkpoint.build_checkpoint(meta, events, chunks))
                 snap = Snapshot(
                     fingerprint=meta["ledger_fingerprint"],
                     state_hash=meta["state_hash"],
@@ -318,6 +370,7 @@ class Snapshots:
                         self._retired.append(self._snap)
                     self._reclaim_locked()
                     self._snap = snap
+                    self._checkpoint = cp
                     published = True
                 return snap
             finally:

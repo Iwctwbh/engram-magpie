@@ -1,4 +1,4 @@
-"""Local review inbox. Only accepted observations cross the ledger boundary."""
+"""Turn journal, AI processing and the authenticated user's memory view."""
 
 import hashlib
 import json
@@ -22,7 +22,17 @@ from engram.query.analysis import RetrievalConfig
 from engram.query.context import ContextPackager
 from engram.query.retrieval import RetrievalService
 
-from . import activity, adjudication, automation, ledger_sync, magpie, observations, routing
+from . import (
+    activity,
+    adjudication,
+    automation,
+    journal,
+    ledger_sync,
+    magpie,
+    observations,
+    reclassification,
+    routing,
+)
 
 
 class Route(BaseModel):
@@ -83,6 +93,7 @@ class Center:
         self.path = outbox_root(state.ledger_dir) / "center.sqlite3"
         self.settings_path = getattr(state, "config_path", None)
         self.lock = threading.RLock()
+        self.journal_lock = threading.Lock()
         self.halt = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.error = ""
@@ -91,6 +102,7 @@ class Center:
         self.sync_thread = threading.Thread(target=self.sync_loop, daemon=True)
         self.next_sync = 0
         self.next_expiry = 0
+        self._next_classify = time.monotonic() + 30
         self._ready = False
         self._learning_epoch = 0
         self._routes_loaded = False
@@ -147,7 +159,7 @@ class Center:
                 CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,ts INTEGER);
                 CREATE TABLE IF NOT EXISTS activity(ts INTEGER,hit INTEGER);
                 CREATE TABLE IF NOT EXISTS vectors(id TEXT PRIMARY KEY, stamp TEXT, vector BLOB);
-                """)
+                """ + journal.SCHEMA + reclassification.SCHEMA)
                 self._ready = True
             yield db
 
@@ -283,7 +295,9 @@ class Center:
                     db.execute("DELETE FROM vectors")
             if not (opt.learn or opt.buffer):
                 self.error = ""
-                with self.db() as db:
+                with self.journal_lock, self.db() as db:
+                    for key, in db.execute("SELECT id FROM job_events WHERE stored=1").fetchall():
+                        journal.finish(db, key, "cancelled")
                     db.execute("DELETE FROM imports WHERE id IN (SELECT id FROM jobs)")
                     db.execute("DELETE FROM jobs")
             effective = self.options()
@@ -349,7 +363,7 @@ class Center:
                     fields = json.loads(stored[0]) if stored else {}
                     if decision:
                         db.execute("INSERT OR REPLACE INTO decisions VALUES(?,?)", (mid, json.dumps(decision)))
-                    if provenance and origin == "gateway":
+                    if provenance and origin in ("gateway", "history"):
                         meta = dict(provenance)
                         if evidence:
                             meta["_evidence"] = evidence[:24]
@@ -481,6 +495,14 @@ class Center:
         key = row["id"][:32]
         eid = "ev-" + key
         with self.state.snapshots.lease() as snap:
+            # Reclassification deliberately preserves the original memory ID.
+            # A restored ledger may have no inbox receipts. Re-observing the
+            # original text must not move a scoped memory back to global.
+            if snap.conn.execute(
+                "SELECT 1 FROM memory_nodes WHERE memory_id=? AND scope<>?",
+                ("mem-" + key, row["scope"]),
+            ).fetchone():
+                return "duplicate"
             old = snap.conn.execute(
                 "SELECT status FROM memory_nodes WHERE scope=? AND text=? "
                 "AND valid_from IS ? AND valid_until IS ?",
@@ -513,18 +535,12 @@ class Center:
                 "SELECT session,quote FROM sources WHERE id=? ORDER BY rowid LIMIT 2",
                 (row["id"],),
             ).fetchall()
-            gateway_evidence = []
-            if row["origin"] == "gateway":
-                meta = db.execute(
-                    "SELECT body FROM gateway_meta WHERE stage='candidate' "
-                    "AND id=? ORDER BY rowid LIMIT 1",
-                    (row["id"],),
-                ).fetchone()
-                if meta:
-                    try:
-                        gateway_evidence = json.loads(meta[0]).get("_evidence", [])
-                    except (TypeError, ValueError, AttributeError):
-                        gateway_evidence = []
+            metadata = {s: json.loads(m) for s, m in db.execute(
+                "SELECT session,body FROM gateway_meta WHERE stage='candidate' "
+                "AND id=? ORDER BY rowid LIMIT 2", (row["id"],))}
+            first = next(iter(metadata.values()), {})
+            gateway_evidence = first.get("_evidence", [])
+            references = {s: m["_source_event_id"] for s, m in metadata.items() if m.get("_source_event_id")}
         via_tool = (writer_context.get() or {}).get("evidence_kind") == "tool_event"
         evidence = [
             {
@@ -546,7 +562,7 @@ class Center:
         ]
         if via_tool and not sources:
             evidence = []
-        # Only cited excerpts of the current turn may enter permanent history.
+        # Do not promote the whole answer or tool output to memory evidence.
         seen_evidence = {item["evidence_id"] for item in evidence}
         for index, item in enumerate(gateway_evidence[:24]):
             if not isinstance(item, dict) or not item.get("note"):
@@ -560,6 +576,11 @@ class Center:
                 "locator": str(item.get("locator") or ("gateway:" + key)),
                 "note": str(item["note"])[:10000],
             })
+        if references:
+            for index, item in enumerate(evidence):
+                sid = sources[index]["session"] if index < len(sources) else next(iter(references))
+                if sid in references:
+                    item["source_event_id"] = references[sid]
         fact = {
             "memory_id": "mem-" + key,
             "type": "fact",
@@ -574,6 +595,8 @@ class Center:
             ),
         }
         fact["capture_origin"] = row["origin"]
+        if references:
+            fact["source_event_ids"] = list(dict.fromkeys(references.values()))
         context = automation.source(writer_context.get() or {})
         if context:
             fact["gateway_context"] = context
@@ -626,7 +649,9 @@ class Center:
         return "accepted"
 
     def enqueue(self, scope, prompt, session, *, history=False, provenance=None, evidence=None):
-        if not prompt.strip() or sensitive(prompt):
+        from .gateway_evidence import clean
+
+        if len(prompt) > 4000 or not clean(prompt, 4000):
             return "skipped"
         # Network retries are idempotent. Reusing a session ID on another
         # device, or obtaining new tool evidence for the same question, is
@@ -658,6 +683,8 @@ class Center:
                     "INSERT OR IGNORE INTO jobs(id,session,scope,prompt,due) VALUES(?,?,?,?,?)",
                     (key, session, scope, prompt, int(time.time())),
                 )
+                if inserted.rowcount:
+                    journal.register(db, key)
                 if inserted.rowcount and provenance and not history:
                     meta = dict(provenance)
                     if opt.learn and opt.confirm and session:
@@ -707,23 +734,25 @@ class Center:
     def extract(self, job, opt, *, epoch=None):
         from .gateway_evidence import support
 
-        config = self.extraction_config(opt)
         with self.db() as db:
-            imported = bool(db.execute("SELECT 1 FROM imports WHERE id=?", (job["id"],)).fetchone())
+            source_event = db.execute("SELECT * FROM job_events WHERE id=?", (job["id"],)).fetchone()
             meta = db.execute(
                 "SELECT body FROM gateway_meta WHERE stage='job' AND id=?", (job["id"],)
             ).fetchone()
-        job_meta = json.loads(meta[0]) if meta else {}
-        job_evidence = job_meta.pop("_evidence", []) if isinstance(job_meta, dict) else []
+        turn = journal.read_turn(self, job["id"], source_event)
+        config = self.extraction_config(opt)
+        imported = turn["origin"] == "history"
+        staged = json.loads(meta[0]) if meta else {}
+        job_meta = dict(turn["context"], _source_event_id=source_event["event_id"])
+        session = job_meta.get("session_digest", "")
+        if "turn_scope" in turn:
+            job_meta["_turn_scope"] = turn["turn_scope"]
+        job_evidence = staged.get("_evidence", [])
         if imported or not opt.capture_context:
             job_evidence = []
-        prior = job_meta.pop("_prior", [])
-        if job_meta.pop("_prior_until", 0) < time.time():
-            prior = []
-        # Old development builds stored auxiliary input inline. Do not send
-        # it after an upgrade, even if that job was waiting in the queue.
-        message = job["prompt"].partition("\n\n[Engram evidence]\n")[0]
-        scope = job["scope"]
+        prior = staged.get("_prior", []) if staged.get("_prior_until", 0) >= time.time() else []
+        message = turn["message"]
+        scope = turn["scope"]
         plan = None
         if not imported and job_meta.get("gateway_key_id"):
             try:
@@ -731,7 +760,7 @@ class Center:
             except ValueError:
                 with self.db() as db:
                     automation.log(db, job["id"], scope, "skip", "项目授权或手动规则已变化，未提交提取")
-                return
+                return "unauthorized"
             job_meta.pop("project", None)
             if scope.startswith(routing.PROJECT):
                 job_meta["project"] = scope.removeprefix(routing.PROJECT)
@@ -750,8 +779,12 @@ class Center:
             if plan:
                 payload["routing"] = plan
             prompt = json.dumps(payload, ensure_ascii=False)
+        instructions = routing.PROMPT if plan else ""
+        if (not plan and not imported and job_meta.get("gateway_key_id")
+                and routing.standard() and scope.startswith(routing.PROJECT)):
+            instructions = routing.RESTRICTED_PROMPT
         doc, _ = ai_client.chat(config, [
-            {"role": "system", "content": observations.PROMPT + (routing.PROMPT if plan else "")},
+            {"role": "system", "content": observations.PROMPT + instructions},
             {"role": "user", "content": prompt},
         ])
         if not isinstance(doc.get("facts"), list):
@@ -771,6 +804,7 @@ class Center:
                 automation.log(db, job["id"], routing.PROJECT + project if project else scope,
                                "skip", "本轮没有需要长期保留的信息")
         input_scope = scope
+        outcomes = []
         for item in doc["facts"][:3]:
             try:
                 if not isinstance(item, dict):
@@ -780,7 +814,7 @@ class Center:
                                             item.get("layer"), tool=via_tool)
                 if not scope:
                     with self.db() as db:
-                        automation.log(db, job["id"], job["scope"], "skip", "缺少可信设备或项目来源")
+                        automation.log(db, job["id"], turn["scope"], "skip", "缺少可信设备或项目来源")
                     continue
                 text, quote, fields = observations.parse(
                     item, scope, message, evidence=job_evidence
@@ -789,7 +823,7 @@ class Center:
             except (ValueError, OverflowError, TypeError):
                 if not imported:
                     with self.db() as db:
-                        automation.log(db, job["id"], job["scope"], "skip", "提取结果格式或原文引证无效")
+                        automation.log(db, job["id"], turn["scope"], "skip", "提取结果格式或原文引证无效")
                 continue
             if (epoch is not None and epoch != self._learning_epoch) or not opt.learn or self.options() != opt:
                 return
@@ -817,18 +851,25 @@ class Center:
                     scope,
                     text,
                     quote,
-                    ("history:" + job["session"])
-                    if imported and job["session"]
-                    else job["session"],
+                    ("history:" + session) if imported and session else session,
                     origin="history" if imported else "gateway",
                     decision=decision,
                     fields=fields,
-                    provenance=fact_meta if fact_meta and not imported else None,
+                    provenance=fact_meta or None,
                     evidence=citations if not imported else None,
                 )
+                outcomes.append(state)
                 if state == "pending" and not opt.confirm and not imported:
                     with self.db() as db:
                         automation.log(db, job["id"], scope, "pending", "已提取，等待手动审核")
+        return outcomes or ("no_facts" if not doc["facts"] else "filtered")
+
+    def ledger_imported(self):
+        """Invalidate routing hints and model replies prepared against a different ledger view."""
+        self.state.snapshots.refresh()
+        with self.lock:
+            self._routes_loaded = False
+            self._learning_epoch += 1
 
     def sync_now(self, *, automatic=False):
         if not self.sync_lock.acquire(blocking=False):
@@ -857,8 +898,7 @@ class Center:
             else:
                 result = ledger_sync.sync(self.state.ledger_dir, opt.sync_repo)
             if result["pulled"]:
-                self.state.snapshots.refresh()
-                self._routes_loaded = False
+                self.ledger_imported()
             self.put("sync_status", f"拉取 {result['pulled']}，推送 {result['pushed']} 条事件")
             self.put("sync_time", str(int(time.time())))
             with self.db() as db:
@@ -930,6 +970,7 @@ class Center:
         with self.lock:
             opt = self.options()
             epoch = self._learning_epoch
+        journal.flush(self)
         automation.tick(self, opt, epoch)
         if self.options() != opt or self._learning_epoch != epoch:
             return
@@ -989,6 +1030,15 @@ class Center:
                     self.put(name + "_since", str(time.time()))
                 self.put(name, now.strftime("%Y-%m-%d %H:%M") if hours else str(now.date()))
                 break
+        # Prefer live turns on a small gateway. Under sustained load give
+        # history one bounded batch every 30s so neither queue starves.
+        with self.db() as db:
+            live = opt.learn and db.execute(
+                "SELECT 1 FROM jobs WHERE attempt<3 AND due<=? LIMIT 1", (time.time(),)
+            ).fetchone()
+        if not live or time.monotonic() >= self._next_classify:
+            reclassification.tick(self, opt, epoch)
+            self._next_classify = time.monotonic() + 30
         if not (opt.learn or opt.buffer):
             return
         with self.db() as db:
@@ -996,18 +1046,21 @@ class Center:
             db.execute(
                 "DELETE FROM imports WHERE id IN (SELECT id FROM jobs WHERE due<?)", (expired,)
             )
+            for key, in db.execute("SELECT id FROM jobs WHERE due<?", (expired,)).fetchall():
+                journal.finish(db, key, "expired")
             db.execute("DELETE FROM jobs WHERE due<?", (expired,))
             if not opt.learn:
                 return
             job = db.execute(
-                "SELECT * FROM jobs WHERE attempt<3 AND due<=? ORDER BY due LIMIT 1", (time.time(),)
+                """SELECT j.* FROM jobs j JOIN job_events e ON e.id=j.id
+                   WHERE e.stored=1 AND attempt<3 AND due<=? ORDER BY due,j.rowid LIMIT 1""", (time.time(),)
             ).fetchone()
         if job:
             with self.lock:
                 if epoch != self._learning_epoch or opt != self.options() or not self.exists(job["id"]):
                     return
             try:
-                self.extract(job, opt, epoch=epoch)
+                result = self.extract(job, opt, epoch=epoch)
             except Exception:
                 with self.lock, self.db() as db:
                     if epoch != self._learning_epoch:
@@ -1023,10 +1076,12 @@ class Center:
             # Never acknowledge a response after the user paused learning,
             # even when they already resumed it before the model returned.
             with self.lock, self.db() as db:
-                if epoch != self._learning_epoch or self.options() != opt:
+                if result is None or epoch != self._learning_epoch or self.options() != opt:
                     return
+                journal.finish(db, job["id"], result)
                 db.execute("INSERT OR REPLACE INTO seen VALUES(?,?)", (job["id"], int(time.time())))
                 db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+            journal.flush(self)
             self.error = ""
 
     def loop(self):
