@@ -184,6 +184,9 @@ class Center:
                 CREATE INDEX IF NOT EXISTS links_by_project ON project_links(project);
                 CREATE TABLE IF NOT EXISTS recent_turns(
                     id TEXT PRIMARY KEY, ts INTEGER, body TEXT);
+                DELETE FROM recent_turns;
+                UPDATE gateway_meta SET body=json_remove(body,'$._prior','$._prior_until')
+                    WHERE stage='job' AND json_valid(body) AND json_type(body,'$._prior') IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS imports(id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY,ts INTEGER);
                 CREATE TABLE IF NOT EXISTS activity(ts INTEGER,hit INTEGER);
@@ -226,12 +229,6 @@ class Center:
             if topic_refs:
                 context.update(_topic_refs=topic_refs, topic_hits=len(topic_refs))
         with self.db() as db:
-            if result == "queued" and provenance.get("_event_id"):
-                context["_turns"] = [provenance["_event_id"]]
-                if provenance.get("_trace"):
-                    db.execute("""UPDATE gateway_log SET source=json_set(source,'$._turns',json(?))
-                                  WHERE operation='recall' AND json_extract(source,'$._trace')=?""",
-                               (json.dumps(context["_turns"]), provenance["_trace"]))
             db.execute(
                 "INSERT INTO gateway_log VALUES(?,?,?,?,?,?)",
                 (int(time.time()), operation, scope, result, hits, json.dumps(context, ensure_ascii=False)),
@@ -425,8 +422,7 @@ class Center:
                             (mid, session, json.dumps(meta, ensure_ascii=False)),
                         )
                     if session:
-                        statement = (provenance or {}).get("_question", quote)
-                        db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, statement))
+                        db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid, session, quote))
                 elif auto and status in ("accepted", "duplicate"):
                     stored = db.execute("SELECT body FROM decisions WHERE id=?", (mid,)).fetchone()
                     known = json.loads(stored[0]) if stored else {}
@@ -594,49 +590,39 @@ class Center:
             metadata = {s: json.loads(m) for s, m in db.execute(
                 "SELECT session,body FROM gateway_meta WHERE stage='candidate' "
                 "AND id=? ORDER BY rowid LIMIT 2", (row["id"],))}
-            first = next(iter(metadata.values()), {})
-            gateway_evidence = first.get("_evidence", [])
-            references = {s: m["_source_event_id"] for s, m in metadata.items() if m.get("_source_event_id")}
-        via_tool = (writer_context.get() or {}).get("evidence_kind") == "tool_event"
-        evidence = [
-            {
-                "evidence_id": eid + "-" + str(i),
-                "kind": "user_question" if via_tool else "user_statement",
-                "locator": src["session"]
-                if src["session"].startswith("history:")
-                else "gateway:" + src["session"],
-                "note": src["quote"],
-            }
-            for i, src in enumerate(sources)
-        ] or [
-            {
-                "evidence_id": eid,
-                "kind": "note" if row["origin"] == "mcp" else "user_statement",
-                "locator": row["origin"] + ":" + key,
-                "note": row["quote"],
-            }
-        ]
-        if via_tool and not sources:
-            evidence = []
-        # Do not promote the whole answer or tool output to memory evidence.
-        seen_evidence = {item["evidence_id"] for item in evidence}
-        for index, item in enumerate(gateway_evidence[:24]):
-            if not isinstance(item, dict) or not item.get("note"):
-                continue
-            evidence_id = f"{eid}-context-{index}"
-            if evidence_id in seen_evidence:
+        references = {s: m["_source_event_id"] for s, m in metadata.items() if m.get("_source_event_id")}
+        # A tool result and a user statement can corroborate the same memory
+        # in different sessions. Preserve their individual kinds and locators.
+        evidence = []
+        for i, src in enumerate(sources):
+            sid = src["session"]
+            if metadata.get(sid, {}).get("evidence_kind") == "tool_event":
                 continue
             evidence.append({
-                "evidence_id": evidence_id,
-                "kind": str(item.get("kind") or "tool_event"),
-                "locator": str(item.get("locator") or ("gateway:" + key)),
-                "note": str(item["note"])[:10000],
+                "evidence_id": eid + "-" + str(i), "kind": "user_statement",
+                "locator": sid if sid.startswith("history:") else "gateway:" + sid,
+                "note": src["quote"], **({"source_event_id": references[sid]} if sid in references else {}),
             })
-        if references:
-            for index, item in enumerate(evidence):
-                sid = sources[index]["session"] if index < len(sources) else next(iter(references))
-                if sid in references:
-                    item["source_event_id"] = references[sid]
+        if not sources and (writer_context.get() or {}).get("evidence_kind") != "tool_event":
+            evidence.append({
+                "evidence_id": eid, "kind": "note" if row["origin"] == "mcp" else "user_statement",
+                "locator": row["origin"] + ":" + key, "note": row["quote"],
+                **({"source_event_id": references[""]} if "" in references else {}),
+            })
+        for index, (sid, meta) in enumerate(metadata.items()):
+            for n, item in enumerate(meta.get("_evidence", [])[:24]):
+                if not isinstance(item, dict) or not item.get("note"):
+                    continue
+                suffix = str(n) if not index else f"{index}-{n}"
+                evidence.append({
+                    "evidence_id": f"{eid}-context-{suffix}",
+                    "kind": str(item.get("kind") or "tool_event"),
+                    "locator": str(item.get("locator") or ("gateway:" + key)),
+                    "note": str(item["note"])[:400],
+                    **({"source_event_id": references[sid]} if sid in references else {}),
+                })
+        if not evidence:
+            raise ValueError("缺少可核对的证据")
         fact = {
             "memory_id": "mem-" + key,
             "type": "fact",
@@ -746,44 +732,16 @@ class Center:
                 if inserted.rowcount and provenance and not history:
                     meta = dict(provenance)
                     meta.pop("_trace", None)
-                    if opt.learn:
-                        provenance["_event_id"] = db.execute(
-                            "SELECT event_id FROM job_events WHERE id=?", (key,)
-                        ).fetchone()[0]
-                    if opt.learn and opt.confirm and session:
-                        # No transcript reads. Only previously learned user turns
-                        # of this same caller, workspace and project can help
-                        # disambiguate a terse follow-up like "make that automatic".
-                        sid = digest(turn_scope, session, meta.get("gateway_key_id"), meta.get("device"),
-                                     meta.get("workspace"), meta.get("agent"))
-                        now = int(time.time())
-                        prior = db.execute(
-                            "SELECT body,ts FROM recent_turns WHERE id=? AND ts>?", (sid, now - 1800)
-                        ).fetchone()
-                        turns = [
-                            turn for turn in (json.loads(prior[0]) if prior else [])
-                            if isinstance(turn, dict) and turn["ts"] > now - 1800
-                            and not recall.is_background_prompt(turn.get("text"))
-                        ]
-                        if turns:
-                            meta["_prior"] = [turn["text"] for turn in turns]
-                            meta["_prior_until"] = turns[0]["ts"] + 1800
-                        user_text = prompt
-                        db.execute(
-                            "INSERT OR REPLACE INTO recent_turns VALUES(?,?,?)",
-                            (sid, now, json.dumps([*turns[-1:], {"ts": now, "text": user_text[:600]}],
-                                                  ensure_ascii=False)),
-                        )
-                        db.execute("""DELETE FROM recent_turns WHERE id IN (
-                            SELECT id FROM recent_turns ORDER BY ts DESC,rowid DESC LIMIT -1 OFFSET 500)""")
-                    if evidence and opt.learn and opt.capture_context:
-                        meta["_evidence"] = evidence[:24]
                     if interaction and opt.learn and opt.capture_context and opt.archive_context:
                         meta["_interaction"] = interaction
+                    elif evidence and opt.learn and opt.capture_context:
+                        meta["_evidence"] = evidence[:24]
                     db.execute(
                         "INSERT INTO gateway_meta VALUES('job',?,?,?)",
                         (key, session, json.dumps(meta, ensure_ascii=False)),
                     )
+                    if opt.learn and opt.confirm and session:
+                        topics.stage(db, key, opt)
         return "queued"
 
     def extraction_config(self, opt):
@@ -818,16 +776,29 @@ class Center:
                 meta = db.execute(
                     "SELECT body FROM gateway_meta WHERE stage='job' AND id=?", (job["id"],)
                 ).fetchone()
-        turn = journal.read_turn(self, job["id"], source_event)
+                if not source_event:
+                    return
+                if not source_event["stored"]:
+                    try:
+                        turn = journal.pending(db, job["id"], opt)
+                    except (ValueError, TypeError):
+                        automation.log(db, job["id"], job["scope"], "skip", "已跳过不符合采集规则的旧消息")
+                        return "filtered"
+                    if not turn:
+                        return
+        legacy = bool(source_event["stored"])
+        if legacy:
+            turn = journal.read_turn(self, job["id"], source_event)
         if not reusable(turn["message"], 4000):
             # Older captures may predate the current privacy and background filters.
             with self.db() as db:
                 automation.log(db, job["id"], turn["scope"], "skip", "已跳过不符合当前采集规则的旧消息")
             return "filtered"
-        config = self.extraction_config(opt)
         imported = turn["origin"] == "history"
         staged = json.loads(meta[0]) if meta else {}
-        job_meta = dict(turn["context"], _source_event_id=source_event["event_id"])
+        job_meta = dict(turn["context"])
+        if legacy:
+            job_meta["_source_event_id"] = source_event["event_id"]
         session = job_meta.get("session_digest", "")
         if "turn_scope" in turn:
             job_meta["_turn_scope"] = turn["turn_scope"]
@@ -837,17 +808,21 @@ class Center:
         if interaction:
             job_evidence = interactions.evidence(interaction, session or source_event["event_id"])
             if interaction["completion"] != "success":
-                # Retain evidence for diagnosis. Never infer completed work from a failed call.
+                # Never infer completed work from a failed call.
                 with self.db() as db:
-                    automation.log(db, job["id"], turn["scope"], "skip", "回答未完整收到，仅记录事件")
+                    automation.log(db, job["id"], turn["scope"], "skip", "回答未完整收到，跳过提炼")
                 return "incomplete"
         if imported or not opt.capture_context:
             job_evidence = []
-        prior = []
-        if staged.get("_prior_until", 0) >= time.time():
-            prior = [text for text in staged.get("_prior", []) if reusable(text, 600)]
         message = turn["message"]
         scope = turn["scope"]
+        if observations.routine(message) and not any(e["kind"] == "tool_event" for e in job_evidence):
+            with self.db() as db:
+                automation.log(db, job["id"], scope, "skip", "简短操作或应答，未写入记忆")
+            return "filtered"
+        config = self.extraction_config(opt)
+        if not legacy and job_evidence:
+            turn["_support"] = topics.supporting_text(job_evidence)
         plan = None
         if not imported and job_meta.get("gateway_key_id"):
             try:
@@ -861,7 +836,10 @@ class Center:
                 job_meta["project"] = scope.removeprefix(routing.PROJECT)
             plan = routing.prepare(self, opt, scope, job_meta, message, job_evidence)
         hint = adjudication.context(job_meta)
-        prepared = topics.prepare(self, opt, turn, source_event["event_id"], scope)
+        window = topics.recent(self, turn, source_event["event_id"], opt, scope) if not legacy else []
+        prior = [p["message"][:600] for _, p in reversed(window[:2])]
+        prepared = topics.prepare(self, opt, turn, source_event["event_id"], scope,
+                                  window=None if legacy else window)
         prompt = message
         if hint or scope != "global" or prior or job_evidence or plan or prepared:
             payload = {
@@ -911,7 +889,13 @@ class Center:
                     if not plan["fixed"]:
                         job_meta["routing"] = "ai"
         parts = topics.collect(doc, prepared, opt, scope, job_meta, plan, project)
-        if review is not None and parts:
+        if parts and not legacy:
+            with self.lock:
+                if not active():
+                    return
+                parts = journal.publish(self, source_event["event_id"], turn, parts)
+                activity.current_turn.set(source_event["event_id"])
+        if review is not None and parts and legacy:
             review["topics"] = parts
         if replay and job["topics_only"]:
             return "topics_only"
@@ -938,6 +922,8 @@ class Center:
                 text, quote, fields = observations.parse(
                     item, scope, message, evidence=job_evidence
                 )
+                if quote in message and (observations.routine(quote) or observations.lookup(message)):
+                    raise ValueError("Routine instruction")
                 citations = support(item, quote, message, job_evidence, fields)
             except (ValueError, OverflowError, TypeError):
                 if not imported:
@@ -949,7 +935,9 @@ class Center:
             decision = None
             fact_meta = dict(job_meta)
             if quote not in message:
-                fact_meta.update(evidence_kind="tool_event", _question=message[:400])
+                fact_meta["evidence_kind"] = "tool_event"
+            if topics.supports_fact(parts, scope, source_event["event_id"], quote, via_tool):
+                fact_meta["_source_event_id"] = source_event["event_id"]
             if opt.confirm and not imported:
                 if item.get("decision") in ("defer", "skip"):
                     decision = {"relation": item["decision"], "auto": False}
@@ -1185,8 +1173,8 @@ class Center:
             if not opt.learn:
                 return
             job = db.execute(
-                """SELECT j.*,e.event_id AS turn_id FROM jobs j JOIN job_events e ON e.id=j.id
-                   WHERE e.stored=1 AND attempt<3 AND due<=? ORDER BY due,j.rowid LIMIT 1""", (time.time(),)
+                """SELECT j.*,e.event_id AS turn_id,e.stored FROM jobs j JOIN job_events e ON e.id=j.id
+                   WHERE attempt<3 AND due<=? ORDER BY due,j.rowid LIMIT 1""", (time.time(),)
             ).fetchone()
         if job:
             with self.lock:
@@ -1194,7 +1182,7 @@ class Center:
                     return
             try:
                 review = {}
-                with activity.turn(job["turn_id"]):
+                with activity.turn(job["turn_id"] if job["stored"] else ""):
                     result = self.extract(job, opt, epoch=epoch, review=review)
             except Exception as exc:
                 if self.busy(exc):
@@ -1209,7 +1197,7 @@ class Center:
                     exhausted = job["attempt"] >= 2
                     activity.record(db, "ai", "failed" if exhausted else "retry",
                                    "提取失败，已重试两次" if exhausted else "提取失败，稍后自动重试", job["scope"],
-                                   turns=[job["turn_id"]])
+                                   turns=[job["turn_id"]] if job["stored"] else [])
                 raise
             # Never acknowledge a response after the user paused learning,
             # even when they already resumed it before the model returned.

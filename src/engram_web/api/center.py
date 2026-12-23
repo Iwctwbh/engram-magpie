@@ -8,7 +8,7 @@ import time
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ..core import (
@@ -531,17 +531,15 @@ def bridge_scope(c, event: Event):
 
 
 @router.post("/gateway/{operation}")
-def gateway(request: Request, event: Event, operation: Literal["recall", "capture", "evidence"],
-            background: BackgroundTasks):
+def gateway(request: Request, event: Event, operation: Literal["recall", "capture", "evidence"]):
     if not event.key:
         raise HTTPException(403, "缺少网关 Key ID")
-    return bridge(request, event.model_copy(update={"gateway": True}), operation, background)
+    return bridge(request, event.model_copy(update={"gateway": True}), operation)
 
 
 @router.post("/bridge/{operation}")
 def bridge(
     request: Request, event: Event, operation: Literal["recall", "capture", "evidence", "search", "suggest"],
-    background: BackgroundTasks,
 ):
     token = os.getenv("ENGRAM_BRIDGE_TOKEN", "")
     if len(token) < 24 or not hmac.compare_digest(
@@ -576,8 +574,6 @@ def bridge(
         return gateway_evidence.stage(c, event, scope)
     if operation == "capture":
         capture_state, source = gateway_evidence.capture(c, event, scope)
-        if capture_state == "queued" and c.options().learn:
-            background.add_task(journal.drain, c)
         track(capture_state)
         state.search_bus.publish({
             "layer": "gateway", "operation": "capture", "mode": "capture",

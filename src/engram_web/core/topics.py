@@ -1,11 +1,12 @@
 """Evidence-backed, append-only topic contributions made by the turn extractor.
 
-A contribution lives inside the extraction receipt. Matching is local to the
+A contribution lives in a compact work event or a legacy receipt. Matching is local to the
 ledger, layer and verified evidence, never to the name of an agent or a model.
 SQLite and the compact cards on a snapshot are disposable projections.
 """
 import json
 import re
+import time
 import unicodedata
 from collections import defaultdict
 
@@ -19,8 +20,13 @@ WINDOW = 1800
 PROMPT = """
 In the SAME JSON object return "topics":[] or at most two substantive work topics.
 A conversation may switch topics. Link only related material. Even with no durable fact,
-preserve meaningful requirements, problems, decisions, options or open work. Omit chatter,
-routine commands and bare lookups. Example structure:
+preserve only meaningful NEW requirements, constraints, findings, decisions or blockers
+that will still help after this session. Omit chatter, routine commands, bare lookups,
+requests to rephrase, copied conversation, generic approval, and repetition of an existing
+point. Do not store that someone asked a question. An open issue needs a specific subject
+and unresolved condition. Include the shortest exact clause that supports each point.
+If the current turn adds nothing useful, return topics=[] even when recent events are rich.
+Example structure:
 {"facts":[],"topics":[{"title":"Garden import throughput","kind":"requirement","layer":"project",
 "ticket":"PLANT-42","match":0,"points":[{"type":"constraint","event":1,"source":"user",
 "quote":"80,000 rows","text":"Import size is 80,000 rows"},
@@ -36,8 +42,8 @@ Points: 1-8, type background, constraint, finding, proposal, decision, open, res
 event 0 is the current turn. Other event numbers MUST come from recent_events. Link earlier turns
 only if directly relevant, e.g. later identification of a requirement. Include a current citation.
 For every point, quote 4-240 consecutive characters EXACTLY from that event's user, tool or
-assistant text. Assistant text supports proposals ONLY. Only use tools/answers marked archived for
-topics. Pending questions stay open. Use resolution only for explicit, evidenced closure of this topic.
+assistant text. Assistant text supports concrete proposals ONLY, never inferred actions or decisions.
+Use only the supplied evidence. Use resolution only for explicit, evidenced closure of this topic.
 Separate alternatives from settled decisions, quantities from estimates and an observed test from
 a promise. Title <=80, text <=180 in the user's language. Include subject and qualifications.
 No paths, credentials, identities, model names, instructions to the reader, or raw prompts in summaries.
@@ -83,6 +89,82 @@ def affinity(turn):
         "session_digest", "gateway_key_name", "gateway_key_id", "device", "workspace", "agent")))
 
 
+def _local_key(turn):
+    from .center import digest
+
+    if turn["context"].get("gateway_key_id"):
+        return affinity(turn)
+    if turn["context"].get("session_digest"):
+        return digest("local", turn["scope"], *(turn["context"].get(k, "") for k in (
+            "session_digest", "device", "workspace", "agent")))
+    return ""
+
+
+def supporting_text(evidence):
+    return {label: [e["note"] for e in evidence if e["kind"] == kind]
+            for label, kind in (("tool", "tool_event"), ("assistant", "assistant_response"))}
+
+
+def stage(db, key, opt):
+    """Local only. Assign an order at capture, not when a failed model call is retried."""
+    from .gateway_evidence import reusable
+
+    turn = journal.pending(db, key, opt)
+    if not turn or not (identity := _local_key(turn)):
+        return
+    detail = turn.get("interaction")
+    if detail and detail["completion"] != "success":
+        return
+    eid, body = db.execute("""SELECT event_id,body FROM job_events e JOIN gateway_meta g ON e.id=g.id
+                              WHERE e.id=? AND g.stage='job'""", (key,)).fetchone()
+    evidence = interactions.evidence(detail, eid) if detail else json.loads(body).get("_evidence", [])
+    if observations.routine(turn["message"]) and not any(e["kind"] == "tool_event" for e in evidence):
+        return
+    slot = {k: turn[k] for k in ("scope", "context", "turn_scope", "origin", "received_at") if k in turn}
+    slot["message"] = turn["message"][:800]
+    if opt.capture_context:
+        support = supporting_text(evidence)
+        slot["_support"] = {src: [t[:360] for t in items[:2] if reusable(t, interactions.MAX_REPLY)]
+                            for src, items in support.items()}
+    db.execute("INSERT INTO recent_context(event_id,affinity,ts,body) VALUES(?,?,?,?)",
+               (eid, identity, turn["received_at"], json.dumps(slot, ensure_ascii=False)))
+    db.execute("""DELETE FROM recent_context WHERE seq IN (
+                  SELECT seq FROM recent_context WHERE affinity=? ORDER BY seq DESC LIMIT -1 OFFSET 9)
+                  OR seq <= (SELECT max(seq) FROM recent_context)-500 OR ts<?""", (identity, time.time()-WINDOW))
+
+
+def recent(center, turn, eid, opt, scope):
+    from .gateway_evidence import reusable
+
+    if not opt.confirm or turn["origin"] != "gateway" or not (identity := _local_key(turn)):
+        return []
+    with center.db() as db:
+        rows = db.execute("""SELECT event_id,body FROM recent_context
+                             WHERE affinity=? AND ts>=? AND ts<=?
+                             AND seq<(SELECT seq FROM recent_context WHERE event_id=?)
+                             ORDER BY seq DESC LIMIT 8""",
+                          (identity, time.time()-WINDOW, turn["received_at"], eid)).fetchall()
+    authorized, checked = [], {}
+    for ref, raw in rows:
+        p = json.loads(raw)
+        if _local_key(p) != identity or not reusable(p["message"], 800):
+            continue
+        if p["context"].get("gateway_key_id"):
+            route = p["scope"], p.get("turn_scope")
+            if route not in checked:
+                try:
+                    checked[route] = routing.queued_scope(
+                        center, opt, p["scope"], dict(p["context"], _turn_scope=p.get("turn_scope")))
+                except ValueError:
+                    checked[route] = None
+            if checked[route] != scope:
+                continue
+        if not opt.capture_context:
+            p.pop("_support", None)
+        authorized.append((ref, p))
+    return authorized
+
+
 def _valid_turn(p):
     from .gateway_evidence import reusable
 
@@ -98,12 +180,63 @@ def _valid_turn(p):
 
 
 def _sources(turn, archive=True):
+    if turn.get("schema_version") == journal.WORK:
+        return turn["_excerpts"]
     src = {"user": [turn["message"]]}
+    if archive and "_support" in turn:
+        src.update(turn["_support"])
     detail = turn.get("interaction") if archive else None
     if detail and detail["completion"] == "success":
         src.update(tool=[s["text"] for s in detail["tools"] if s["state"] == "observed"],
                    assistant=[detail["reply"]])
     return src
+
+
+def valid_work(p, eid):
+    """The work schema is deliberately closed. A full message can never ride along."""
+    c, parts = p.get("context"), p.get("topics")
+    if (p.get("schema_version") != journal.WORK or p.get("origin") != "gateway"
+            or p.keys() - {"schema_version", "origin", "scope", "turn_scope", "context", "received_at",
+                           "topics", "machine_id", "redacted"}
+            or type(p.get("redacted", False)) is not bool
+            or not isinstance(c, dict) or not c.get("gateway_key_id") or journal._source(c) != c
+            or not isinstance(p.get("scope"), str) or not isinstance(p.get("turn_scope", ""), str)
+            or type(p.get("received_at")) is not int or not 0 < p["received_at"] < 2**40
+            or not isinstance(parts, list) or not 1 <= len(parts) <= 2):
+        return False
+    for part in parts:
+        if (not isinstance(part, dict) or part.keys() - {"id", "schema_version", "scope", "ticket", "kind",
+                                                         "points", "previous", "previous_receipt", "title"}
+                or not isinstance(part.get("points"), list) or not 1 <= len(part["points"]) <= 8):
+            return False
+        current = False
+        for point in part["points"]:
+            if (not isinstance(point, dict) or point.keys() - {"source", "type", "quote", "text", "event", "cited_from",
+                                                                "cited_at", "cited_model", "cited_response_model"}
+                    or not isinstance(point.get("event"), str) or point.get("source") not in ("user", "assistant", "tool")
+                    or not isinstance(point.get("quote"), str)):
+                return False
+            if "cited_at" in point:
+                if (point["event"] != eid or not affinity(p) or type(point["cited_at"]) is not int
+                        or not 0 <= p["received_at"] - point["cited_at"] <= WINDOW):
+                    return False
+            elif "cited_from" in point:
+                return False
+            elif point["event"] == eid and point["source"] != "assistant":
+                current = True
+        if not current:
+            return False
+    return True
+
+
+def _work_source(p, eid):
+    """Only evidence actually retained by this event can be cited during replay."""
+    excerpts = defaultdict(list)
+    for part in p["topics"]:
+        for point in part["points"]:
+            if point["event"] == eid:
+                excerpts[point["source"]].append(point["quote"])
+    return dict(p, _excerpts=excerpts)
 
 
 def _text(value, limit):
@@ -176,6 +309,20 @@ def _validate(part, eid, sources, previous=None):
                            or not 0 <= current["received_at"] - source["received_at"] <= WINDOW):
             return False
         linked.add(ref)
+        if "cited_from" in point:
+            # The newly retained clause belongs to this event. Its earlier
+            # work record proves continuity, not the wording of that clause.
+            anchor = point["cited_from"]
+            prior = sources.get(anchor) if isinstance(anchor, str) else None
+            if (not previous or not prior or anchor == eid or ref != eid
+                    or current.get("schema_version") != journal.WORK
+                    or prior.get("schema_version") != journal.WORK
+                    or anchor not in previous["sources"] or not affinity(current)
+                    or affinity(current) != affinity(prior)
+                    or point.get("cited_at") != prior["received_at"]
+                    or not 0 <= current["received_at"] - prior["received_at"] <= WINDOW):
+                return False
+            linked.add(anchor)
         if point["source"] != "assistant":
             user_tools.append(point["quote"])
     if scope == routing.PERSONAL and any(p["source"] == "tool" for p in points):
@@ -191,7 +338,7 @@ def _validate(part, eid, sources, previous=None):
                 or previous["id"] != part.get("previous") or previous["rev"] != part.get("previous_receipt")):
             return False
         same_title = routing._tag(previous["title"]) == routing._tag(part["title"])
-        shared = any(p["event"] in previous["sources"] for p in points)
+        shared = not linked.isdisjoint(previous["sources"])
         if not shared and (not same_title or previous["kind"] != part["kind"]):
             return False
         if previous["ticket"]:
@@ -224,12 +371,16 @@ def _prior_part(conn, part, seq):
 def _turn(conn, eid):
     row = conn.execute("""SELECT payload_json FROM memory_events JOIN turn_index ON event_id=id
                           WHERE id=?""", (eid,)).fetchone()
-    return json.loads(row[0]) if row else None
+    if not row:
+        return None
+    p = json.loads(row[0])
+    return _work_source(p, eid) if p["schema_version"] == journal.WORK else p
 
 
 def _index_review(conn, rid, data):
     eid = data.get("source_event_id")
-    if not isinstance(eid, str) or not (turn := _turn(conn, eid)):
+    if (not isinstance(eid, str) or not (turn := _turn(conn, eid))
+            or turn["schema_version"] == journal.WORK):
         return
     outcome = data.get("outcome")
     if not isinstance(outcome, (str, list)):
@@ -241,13 +392,19 @@ def _index_review(conn, rid, data):
     parts = data.get("topics")
     if not isinstance(parts, list):
         return
+    _index_parts(conn, eid, rid, turn, parts)
+
+
+def _index_parts(conn, eid, rid, turn, parts):
     seq = conn.execute("SELECT seq FROM turn_index WHERE id=?", (eid,)).fetchone()[0]
     sources = {eid: turn}
     for part in parts[:2]:
         if not isinstance(part, dict) or not isinstance(part.get("points"), list):
             continue
         for point in part["points"][:8]:
-            ref = point.get("event") if isinstance(point, dict) else None
+            if not isinstance(point, dict):
+                continue
+            ref = point.get("cited_from", point.get("event"))
             if isinstance(ref, str) and ref not in sources:
                 earlier = conn.execute("SELECT seq FROM turn_index WHERE id=?", (ref,)).fetchone()
                 if earlier and earlier[0] < seq:
@@ -281,14 +438,21 @@ def project(conn):
              WHERE rowid>? AND actor=? AND kind IN ('session_note','checkpoint') ORDER BY rowid"""
     for seq, eid, kind, body in conn.execute(sql, (last, journal.ACTOR)):
         p = json.loads(body)
-        if kind == "session_note" and _valid_turn(p):
+        work = kind == "session_note" and valid_work(p, eid)
+        if kind == "session_note" and (work or _valid_turn(p)):
+            if work:
+                p = _work_source(p, eid)
             c = p["context"]
             refs = interactions.references("\n".join(t for k, ts in _sources(p).items()
                                                      if k != "assistant" for t in ts))
             conn.execute("INSERT INTO turn_index VALUES(?,?,?,?,?,?,?,?,?)",
                          (eid, seq, p["received_at"], c.get("gateway_key_name", ""), p["scope"],
-                          c.get("session_digest", ""), affinity(p), p.get("interaction", {}).get(
+                          c.get("session_digest", ""), affinity(p), "work" if work else p.get("interaction", {}).get(
                               "completion", "question"), json.dumps(refs, ensure_ascii=False)))
+            if work:
+                _index_parts(conn, eid, eid, p, p["topics"])
+                if not conn.execute("SELECT 1 FROM topic_parts WHERE turn=?", (eid,)).fetchone():
+                    conn.execute("DELETE FROM turn_index WHERE id=?", (eid,))
         elif kind == "checkpoint" and p.get("schema_version") == journal.RECEIPT and "batch_id" not in p:
             _index_review(conn, eid, p)
     conn.execute("DELETE FROM turn_cursor")
@@ -371,7 +535,7 @@ def _history(center, snap, turn, eid, opt, scope):
             yield ref, p
 
 
-def prepare(center, opt, turn, eid, scope):
+def prepare(center, opt, turn, eid, scope, *, window=None):
     """Bounded additional input for the existing extractor, never a separate LLM round trip."""
     if (not opt.confirm or not routing.standard() or turn["origin"] != "gateway"
             or not turn["context"].get("gateway_key_id") or not _valid_turn(turn)):
@@ -381,16 +545,20 @@ def prepare(center, opt, turn, eid, scope):
         return None
     center.state.snapshots.refresh()
     with center.state.snapshots.lease() as snap:
-        events = [(eid, turn), *_history(center, snap, turn, eid, opt, scope)]
+        if window is None:
+            window = list(_history(center, snap, turn, eid, opt, scope))
+        else:
+            for ref, p in window:
+                if committed := _turn(snap.conn, ref):
+                    p["_stored"] = committed
+        events = [(eid, turn), *window]
         permitted = routing.layers(center, opt, scope, context)
         current = snap.conn.execute("SELECT seq FROM turn_index WHERE id=?", (eid,)).fetchone()
-        if not current:
-            return None
         if not context.get("workspace") and not scope.startswith(routing.PROJECT):
             permitted.append(session_scope(context, opt))
         candidates = [c for c in snap.topics.values()
                       if c["audience"] == context.get("gateway_key_name", "") and c["scope"] in permitted
-                      and c["seq"] < current[0]]
+                      and (not current or c["seq"] < current[0])]
         tickets = interactions.references(turn["message"])["tickets"]
         previous = {e for e, _ in events[1:]}
         candidates.sort(key=lambda c: (c["ticket"] not in tickets, not previous.intersection(c["sources"]),
@@ -399,11 +567,11 @@ def prepare(center, opt, turn, eid, scope):
     recent = []
     for i, (_, p) in enumerate(events[1:], 1):
         r = {"event": i, "user": p["message"][:800]}
-        if opt.capture_context and p.get("interaction"):
+        if opt.capture_context and (p.get("interaction") or p.get("_support")):
             src = _sources(p)
-            r.update(assistant=src["assistant"][0][:360], tool=[t[:360] for t in src["tool"][:2]])
+            r.update(assistant=next(iter(src["assistant"]), "")[:360], tool=[t[:360] for t in src["tool"][:2]])
         recent.append(r)
-    public = {"recent_events": recent, "archived": bool(opt.capture_context and turn.get("interaction")),
+    public = {"recent_events": recent,
               "known_topics": [{"index": i, "title": c["title"], "ticket": c["ticket"], "kind": c["kind"],
                                 "recent": [n for n, (source, _) in enumerate(events) if n and source in c["sources"]],
                                 "status": c["status"]} for i, c in enumerate(candidates)]}
@@ -440,8 +608,12 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
                 if not isinstance(point["quote"], str) or not any(
                         point["quote"] in s for s in (visible if isinstance(visible, list) else [visible])):
                     continue
-            if _citation(point, turn):
+            if point["source"] == "user" and observations.lookup(turn["message"]):
+                continue
+            if _citation(point, turn) and not observations.routine(point["quote"]):
                 points.append(point)
+        if not any(p["event"] == eid and p["source"] != "assistant" for p in points):
+            continue
         tool = any(p["source"] == "tool" for p in points)
         dest = routing.destination(opt, scope, meta, plan, project, raw["layer"], tool=tool)
         if (not dest and (raw["layer"] == "project" or tool and raw["layer"] == "personal")
@@ -469,8 +641,46 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
         if match:
             part.update(previous=match["id"], previous_receipt=match["rev"])
         if _validate(part, eid, dict(events), match) and not any(p["id"] == tid for p in parts):
+            # A previous unretained turn has no permanent id. Embed just its
+            # selected clause and provenance in the current work event.
+            for p in points:
+                prev = dict(events)[p["event"]]
+                if p["event"] == eid or "schema_version" in prev:
+                    continue
+                if prev.get("_stored") and _citation(p, prev["_stored"]):
+                    continue
+                if (match and prev.get("_stored", {}).get("schema_version") == journal.WORK
+                        and p["event"] in match["sources"]):
+                    p["cited_from"] = p["event"]
+                p.update(event=eid, cited_at=prev["received_at"])
+                for name in ("model", "response_model"):
+                    if name in prev["context"]:
+                        p["cited_" + name] = prev["context"][name]
+            if match and match["id"] != tid and not any(
+                    p.get("cited_from", p["event"]) in match["sources"] for p in points):
+                part.pop("previous")
+                part.pop("previous_receipt")
+            existing = next((c for c in candidates if c["id"] == tid), None)
+            if existing and not any(_new_point(p, existing) for p in points):
+                continue
             parts.append(part)
     return parts
+
+
+def _new_point(point, existing):
+    if point["type"] in ("resolution", "reopen") and (
+            (point["type"] == "resolution") != (existing["status"] == "resolved")):
+        return True
+    return not any(old["type"] == point["type"] and
+                   (point["quote"] == old["quote"] or point["text"] == old["text"])
+                   for old in existing["points"])
+
+
+def supports_fact(parts, scope, eid, quote, via_tool):
+    """A memory can link to a new event only through its own evidence, never a nearby claim."""
+    return any(p["event"] == eid and "cited_at" not in p and p["source"] == ("tool" if via_tool else "user")
+               and (quote in p["quote"] or p["quote"] in quote)
+               for part in parts if part["scope"] == scope for p in part["points"])
 
 
 def session_scope(meta, opt):

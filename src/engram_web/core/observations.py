@@ -19,6 +19,11 @@ Extract at most 3 explicit, durable observations in the original language. A que
 contain independently stated facts or constraints. Preserve those clauses with qualifiers,
 units and subject. Do not infer the answer. Exclude the question itself, one-off requests,
 secrets, hypothetical numbers, speculative plans and unsupported claims. Use "facts":[] for these.
+This is a memory store. Do not summarize a chat or keep a record that the user asked,
+pasted, translated, edited, acknowledged or approved something once. Preserve only reusable
+information that would change a future answer. A quoted email, draft or pasted model reply
+is not necessarily the user's own decision or an established fact. If unsure, omit it.
+Use the shortest self-contained supporting clause. Do not include adjacent conversation.
 When message, context and scope are provided, context is only a project hint, never evidence.
 previous_user_turns can resolve a reference in the CURRENT message. Do not extract or quote previous
 turns as a new fact. If a decision only concerns one product feature, name that feature explicitly.
@@ -56,6 +61,23 @@ Keep abstract within 160 characters and key within 100. Only give ISO 8601 valid
 with explicit timezone when supported by the quote. If missing or ambiguous use null.
 Never invent dates, identities, status, evidence references or replacement targets."""
 )
+
+
+def routine(value):
+    """Only standalone workflow commands, never a prefix of a substantive message."""
+    text = unicodedata.normalize("NFKC", value).strip().casefold()
+    return bool(re.fullmatch(
+        r"(?:(?:git\s+)?commit(?:[\s,+&和并再]+(?:git\s+)?push)?|(?:git\s+)?push|"
+        r"继续(?:吧|哦)?|好的?|收到|明白了|谢谢(?:你)?|你好|嗨|嗯+|行|"
+        r"提交(?:并推送)?|推送|ok(?:ay)?|hi|hello|thanks?|thank you|continue)[!。.,~\s]*", text))
+
+
+def lookup(value):
+    """Bare definition requests are not evidence about the object being looked up."""
+    text = unicodedata.normalize("NFKC", value).strip().casefold()
+    return bool(re.fullmatch(
+        r"(?:(?:请问\s*)?[\w./ -]{1,80}(?:是什么(?:项目|意思)?|是啥|什么意思)|"
+        r"(?:what is|what's|who is|define)\s+[\w./ -]{1,80})\s*[?。!]*", text))
 
 
 class Observation(BaseModel):

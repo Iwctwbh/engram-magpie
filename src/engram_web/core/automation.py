@@ -50,14 +50,12 @@ def schedule(center, enabled, *, learning=True):
     with center.db() as db:
         gateway_evidence.purge(db, active=allow_context, archive=allow_context and opt.archive_context)
         if enabled and learning:
-            db.execute("DELETE FROM recent_turns WHERE ts<?", (time.time() - 1800,))
-            db.execute("""UPDATE gateway_meta SET body=json_remove(body,'$._prior','$._prior_until')
-                          WHERE stage='job' AND json_valid(body)
-                          AND json_extract(body,'$._prior_until')<?""", (time.time(),))
+            db.execute("DELETE FROM recent_context WHERE ts<?", (time.time() - 1800,))
+            if not allow_context:
+                db.execute("""UPDATE recent_context SET body=json_remove(body,'$._support')
+                              WHERE json_type(body,'$._support') IS NOT NULL""")
         else:
-            db.execute("DELETE FROM recent_turns")
-            db.execute("""UPDATE gateway_meta SET body=json_remove(body,'$._prior','$._prior_until')
-                          WHERE stage='job' AND json_valid(body) AND json_type(body,'$._prior') IS NOT NULL""")
+            db.execute("DELETE FROM recent_context")
         db.execute("""DELETE FROM ai_tasks WHERE NOT EXISTS (
                       SELECT 1 FROM inbox i WHERE i.id=ai_tasks.id AND i.state IN ('assessing','observing'))""")
         if not enabled:

@@ -1,9 +1,7 @@
-"""Capture accepted turns in the per-user event ledger before model execution.
+"""Temporary extraction jobs and append-only, evidence-backed work events.
 
-SQLite is a short-lived transport outbox. The hook can return "queued" without
-waiting for full ledger preflight on a small server. The worker and the HTTP
-background task drain the same outbox using stable ids, even after a crash.
-Only the ledger is authoritative for durable input and extraction receipts.
+Unreviewed prompts live only in the local queue. Legacy turns are verified
+against their original ledger offsets, never rewritten during an upgrade.
 """
 
 import json
@@ -12,13 +10,14 @@ import time
 from uuid import uuid4
 
 from engram.domain.codec import event_hash
-from engram.ledger import append_events, iter_ledger_entries, utc_now_iso
+from engram.ledger import append_events, utc_now_iso
 
 from . import activity, automation, interactions
 
 TURN = "engram.turn/1"
 INTERACTION = "engram.turn/2"
 VERSIONS = (TURN, INTERACTION)
+WORK = "engram.work/1"
 RECEIPT = "engram.extraction/1"
 ACTOR = "engram-capture"
 SCHEMA = """
@@ -28,6 +27,9 @@ CREATE TABLE IF NOT EXISTS job_events(
 CREATE TRIGGER IF NOT EXISTS clear_job_event AFTER DELETE ON jobs BEGIN
     DELETE FROM job_events WHERE id=OLD.id;
 END;
+CREATE TABLE IF NOT EXISTS recent_context(
+    seq INTEGER PRIMARY KEY, event_id TEXT UNIQUE, affinity TEXT, ts INTEGER, body TEXT);
+CREATE INDEX IF NOT EXISTS recent_by_session ON recent_context(affinity,ts,seq);
 CREATE TABLE IF NOT EXISTS journal_outbox(event_id TEXT PRIMARY KEY, body TEXT NOT NULL);
 """
 
@@ -72,8 +74,7 @@ def _turn(row, *, archive=False):
         payload.update(schema_version=INTERACTION, interaction=detail)
     if MASK in message or MASK in json.dumps(payload.get("interaction"), ensure_ascii=False):
         payload["redacted"] = True
-    return {"id": row["event_id"], "ts": utc_now_iso(), "parents": None,
-            "actor": ACTOR, "kind": "session_note", "payload": payload, "provenance": source}
+    return payload
 
 
 def read_event(center, location):
@@ -111,78 +112,61 @@ def read_turn(center, key, location):
     return payload
 
 
-def flush(center):
-    """The extraction worker only consumes jobs whose source passed fsync.
+def pending(db, key, options):
+    """Build an in-memory input. No queued turn is passed to the ledger writer."""
+    row = db.execute("""
+        SELECT j.*,e.event_id,e.created,g.body,i.id IS NOT NULL AS imported
+        FROM jobs j JOIN job_events e ON j.id=e.id
+        LEFT JOIN gateway_meta g ON g.stage='job' AND g.id=j.id AND g.session=j.session
+        LEFT JOIN imports i ON i.id=j.id WHERE e.stored=0 AND j.id=?
+    """, (key,)).fetchone()
+    if not row:
+        return None
+    return _turn(row, archive=options.capture_context and options.archive_context)
 
-    Register pre-upgrade jobs and promoted local buffers here too. Only a
-    separately opted-in, bounded interaction may join the original question.
-    """
+
+def flush(center):
+    """Register upgraded buffers and drain already approved legacy analysis receipts."""
     with center.journal_lock:
         with center.db() as db:
-            options = center.options()
-            if options.learn:
-                for key, in db.execute("""SELECT id FROM jobs WHERE id NOT IN (SELECT id FROM job_events)
-                                          AND due>=?""", (time.time() - 86400,)).fetchall():
-                    register(db, key)
-                rows = db.execute("""
-                    SELECT j.*,e.event_id,e.created,g.body, i.id IS NOT NULL AS imported
-                    FROM jobs j JOIN job_events e ON j.id=e.id
-                    LEFT JOIN gateway_meta g ON g.stage='job' AND g.id=j.id AND g.session=j.session
-                    LEFT JOIN imports i ON i.id=j.id
-                    WHERE e.stored=0 AND j.due>=? ORDER BY j.rowid LIMIT 64
-                """, (time.time() - 86400,)).fetchall()
-            else:
-                rows = []
+            for key, in db.execute("""SELECT id FROM jobs WHERE id NOT IN (SELECT id FROM job_events)
+                                      AND due>=?""", (time.time() - 86400,)).fetchall():
+                register(db, key)
             receipts = [json.loads(v) for v, in db.execute(
                 "SELECT body FROM journal_outbox ORDER BY rowid LIMIT 100")]
-        if not rows and not receipts:
-            return
-        turns, invalid = [], []
-        for row in rows:
-            try:
-                turns.append(_turn(row, archive=options.archive_context and options.capture_context))
-            except (ValueError, TypeError):
-                # Older queues did not use the current content filter. A blocked
-                # item must never reach AI, or hold up unrelated accepted turns.
-                invalid.append((row["id"],))
-        if invalid:
+        if receipts:
+            append_events(center.state.ledger_dir, receipts, idempotent=True)
             with center.db() as db:
-                db.executemany("DELETE FROM imports WHERE id=?", invalid)
-                db.executemany("DELETE FROM jobs WHERE id=?", invalid)
-                activity.record(db, "journal", "skip", f"已跳过 {len(invalid)} 条不符合采集规则的旧消息")
-        if not turns and not receipts:
-            return
-        locations = {}
-        append_events(center.state.ledger_dir, [*receipts, *turns], idempotent=True, locations=locations)
-        # A crash between fsync and recording the offsets produces an idempotent
-        # retry. Recover its locations by scanning the ledger only on that path.
-        missing = {e["id"] for e in turns} - locations.keys()
-        if missing:
-            for event, chunk, _, offset in iter_ledger_entries(
-                    center.state.ledger_dir, tolerate_uncommitted_tail=True):
-                if event["id"] in missing and "batch_id" not in event["payload"]:
-                    locations[event["id"]] = (chunk, offset)
-                    missing.remove(event["id"])
-                    if not missing:
-                        break
-        with center.db() as db:
-            db.executemany("DELETE FROM journal_outbox WHERE event_id=?", [(r["id"],) for r in receipts])
-            db.executemany("UPDATE job_events SET stored=1,chunk=?,byte_offset=? WHERE event_id=?",
-                           [(*locations[e["id"]], e["id"]) for e in turns])
-            if turns:
-                activity.record(db, "journal", "recorded", f"已记录 {len(turns)} 条原始事件，等待 AI 提炼",
-                                turns=[e["id"] for e in turns])
+                db.executemany("DELETE FROM journal_outbox WHERE event_id=?", [(r["id"],) for r in receipts])
 
 
-def drain(center):
-    """Best effort after the HTTP response. A failure leaves the outbox intact."""
-    try:
-        flush(center)
-    except Exception as exc:  # noqa: BLE001 - the worker retries without sending to AI
-        if center.busy(exc):
-            return  # The job is durable. Avoid blocking again to log to a locked queue.
+def publish(center, eid, turn, parts):
+    """Commit only verified progress. A retry must never change an accepted contribution."""
+    from . import topics
+
+    with center.journal_lock:
+        with center.state.snapshots.lease() as snap:
+            existing = snap.conn.execute("SELECT completion FROM turn_index WHERE id=?", (eid,)).fetchone()
+            if existing:
+                if existing[0] != "work":
+                    raise ValueError("事件标识冲突")
+                return [json.loads(v) for v, in snap.conn.execute(
+                    "SELECT body FROM topic_parts WHERE turn=?", (eid,))]
+        payload = {key: turn[key] for key in ("origin", "scope", "context", "received_at", "turn_scope")
+                   if key in turn}
+        payload.update(schema_version=WORK, topics=parts)
+        if turn.get("redacted"):
+            payload["redacted"] = True
+        if not topics.valid_work(payload, eid):
+            raise ValueError("工作事件未通过验证")
+        event = {"id": eid, "ts": utc_now_iso(), "parents": None, "actor": ACTOR,
+                 "kind": "session_note", "payload": payload, "provenance": turn["context"]}
+        append_events(center.state.ledger_dir, [event], idempotent=True)
+        center.state.snapshots.refresh()
         with center.db() as db:
-            activity.record(db, "journal", "retry", "原始事件暂未入账，保留队列并自动重试")
+            activity.record(db, "journal", "recorded", f"保留 {len(parts)} 个主题的新进展与引文",
+                            parts[0]["scope"], turns=[eid])
+        return parts
 
 
 def finish(db, key, result, *, review=None):

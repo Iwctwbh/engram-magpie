@@ -51,7 +51,7 @@ def synced(db, result, target):
 
 
 def _link(event, source, links):
-    if source.get("_turns") or source.get("_results") or source.get("_appended") or source.get("_topic_refs"):
+    if any(source.get(k) for k in ("_turns", "_results", "_appended", "_topic_refs", "_memory")):
         from .center import digest
 
         # A matching capture may attach a turn after the recall was displayed.
@@ -73,14 +73,17 @@ def timeline(center, links=None):
                 "source": public_source(source),
             })
             _link(events[-1], source, links)
-        for row in db.execute("""SELECT a.ts,a.scope,a.action,a.reason,a.score,l.turn_id,a.rowid AS seq FROM ai_log a
+        for row in db.execute("""SELECT a.ts,a.scope,a.action,a.reason,a.score,l.turn_id,a.id,a.rowid AS seq FROM ai_log a
                                  LEFT JOIN ai_log_links l ON l.seq=a.rowid ORDER BY a.rowid DESC LIMIT 200"""):
             event = dict(row)
             turn_id = event.pop("turn_id")
+            mid = event.pop("id")
             seq = event.pop("seq")
             events.append({"kind": "ai", **event})
             if turn_id:
                 _link(events[-1], {"_turns": [turn_id], "_seq": seq}, links)
+            elif event["action"] == "accepted":
+                _link(events[-1], {"_memory": "mem-" + mid[:32], "_seq": seq}, links)
         for row in db.execute("""SELECT created,scope FROM inbox i WHERE state='duplicate' AND
                                  NOT EXISTS (SELECT 1 FROM ai_log a WHERE a.id=i.id AND a.action='duplicate')
                                  ORDER BY created DESC LIMIT 100"""):
@@ -115,7 +118,7 @@ def preview(center, ref):
 
     from .center import digest
     from .gateway_evidence import clean
-    from .journal import ACTOR, VERSIONS, read_turn
+    from .journal import ACTOR, VERSIONS, WORK, read_turn
 
     links = {}
     timeline(center, links)
@@ -159,7 +162,10 @@ def preview(center, ref):
                 turn_data = read_turn(center, location["id"], location)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        if turn_data.get("schema_version") in VERSIONS:
+        if turn_data.get("schema_version") == WORK:
+            for part in turn_data["topics"]:
+                add("工作进展", part["title"] + " · " + "、".join(p["text"] for p in part["points"]), part["scope"])
+        elif turn_data.get("schema_version") in VERSIONS:
             add("用户消息", turn_data.get("message"))
             from .interactions import valid
 
@@ -170,6 +176,11 @@ def preview(center, ref):
                 add("可见回答" if detail["completion"] == "success" else "回答片段", detail["reply"])
     with center.state.snapshots.lease() as snap:
         now = datetime.now(UTC)
+        if link.get("_memory"):
+            row = snap.conn.execute("""SELECT text,scope FROM memory_nodes
+                WHERE memory_id=? AND status='active'""", (link["_memory"],)).fetchone()
+            if row:
+                add("已写入记忆", *row)
         for tid, rev in link.get("_topic_refs", ()):
             card = snap.topics.get(tid)
             if card and card["rev"] == rev:

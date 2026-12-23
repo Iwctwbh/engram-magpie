@@ -10,13 +10,31 @@ def _part(card):
     return {k: card[k] for k in ("id", "scope", "ticket", "title", "status", "kind", "updated", "sessions")}
 
 
+def _title(p):
+    if p.get("schema_version") == journal.WORK:
+        return " · ".join((t["ticket"] + " " + t["title"]).strip() for t in p["topics"])
+    return p["message"]
+
+
+def _scopes(conn, eid, scope, completion):
+    # Preserve the request's original scope for authorisation and replay.
+    # A working note may contain contributions to two different scopes.
+    if completion == "work":
+        scopes = [s for s, in conn.execute(
+            "SELECT DISTINCT json_extract(body,'$.scope') FROM topic_parts WHERE turn=? ORDER BY 1", (eid,))]
+        if scopes:
+            return {"scope": scopes[0], "scopes": scopes}
+    return {"scope": scope}
+
+
 def _raw(center, conn, event):
     row = conn.execute("""
         SELECT l.chunk,l.line,l.byte_offset
         FROM memory_events e JOIN ledger_locations l USING(event_id) WHERE e.event_id=?""", (event,)).fetchone()
     if row:
         envelope = journal.read_event(center, {"event_id": event, "chunk": row[0], "byte_offset": row[2]})
-        return {"id": event, "kind": envelope["kind"], "event": envelope, "chunk": row[0], "line": row[1]}
+        kind = "work" if envelope["payload"].get("schema_version") == journal.WORK else envelope["kind"]
+        return {"id": event, "kind": kind, "event": envelope, "chunk": row[0], "line": row[1]}
     raise ValueError("本账本没有找到此事件")
 
 
@@ -49,8 +67,11 @@ def _details(center, snap, mode, event):
         raise ValueError("找不到原始对话事件")
     cards = [_part(snap.topics[tid]) for tid, in conn.execute(
         "SELECT DISTINCT id FROM topic_links WHERE source=?", (event,)) if tid in snap.topics]
-    return {"id": event, "message": p["message"], "context": p["context"],
-            "scope": p["scope"], "ts": p["received_at"], "session": info[1], "origin": p["origin"],
+    return {"id": event, "message": _title(p), "context": p["context"],
+            "completion": "work" if raw["kind"] == "work" else p.get("interaction", {}).get("completion", "question"),
+            "points": [point for part in p.get("topics", []) for point in part["points"]] if raw["kind"] == "work" else [],
+            **_scopes(conn, event, p["scope"], raw["kind"]),
+            "ts": p["received_at"], "session": info[1], "origin": p["origin"],
             "interaction": p.get("interaction"), "redacted": p.get("redacted", False),
             "reviews": info[5] or 0, "outcome": json.loads(info[2]) if info[2] else None,
             "refs": json.loads(info[0]), "receipt": info[3], "replay": bool(info[4]),
@@ -60,33 +81,41 @@ def _details(center, snap, mode, event):
 
 def _turns(conn, q, scope, session, topic, state, offset):
     where, params = ["1=1"], []
-    for field, value in (("t.scope", scope), ("t.session", session)):
-        if value:
-            where.append(field + "=?")
-            params.append(value)
+    if scope:
+        where.append("""((t.completion<>'work' AND t.scope=?) OR (t.completion='work' AND EXISTS(
+            SELECT 1 FROM topic_parts p WHERE p.turn=t.id AND json_extract(p.body,'$.scope')=?)))""")
+        params.extend((scope, scope))
+    if session:
+        where.append("t.session=?")
+        params.append(session)
     if topic:
         where.append("EXISTS(SELECT 1 FROM topic_links WHERE source=t.id AND id=?)")
         params.append(topic)
     if q:
         where.append("(instr(lower(e.payload_json),lower(?))>0 OR instr(t.id,?)>0)")
         params.extend((q, q))
-    if state == "incomplete":
-        where.append("t.completion NOT IN ('question','success')")
+    if state == "work":
+        where.append("t.completion='work'")
+    elif state == "legacy":
+        where.append("t.completion<>'work'")
+    elif state == "incomplete":
+        where.append("t.completion NOT IN ('question','success','work')")
     elif state == "no_facts":
         where.append("r.outcome IN ('\"no_facts\"','\"filtered\"')")
     elif state == "unprocessed":
-        where.append("r.turn IS NULL")
+        where.append("r.turn IS NULL AND t.completion<>'work'")
     elif state == "linked":
         where.append("EXISTS(SELECT 1 FROM topic_links WHERE source=t.id)")
     elif state == "archived":
-        where.append("t.completion<>'question'")
+        where.append("t.completion NOT IN ('question','work')")
     elif state:
         raise ValueError("请选择有效的事件类型")
     statement = """ FROM turn_index t JOIN memory_events e ON e.event_id=t.id
                  LEFT JOIN turn_reviews r ON r.turn=t.id WHERE """ + " AND ".join(where)
     total = conn.execute("SELECT count(*)" + statement, params).fetchone()[0]
     return total, [
-        {"id": eid, "scope": sc, "ts": ts, "completion": status, "title": json.loads(payload)["message"][:180],
+        {"id": eid, **_scopes(conn, eid, sc, status), "ts": ts, "completion": status,
+         "title": _title(json.loads(payload))[:180],
          "context": json.loads(payload)["context"], "outcome": json.loads(result) if result else None,
          "linked": count, "replay": bool(replayed), "session": sid}
         for eid, sc, ts, status, payload, result, count, replayed, sid in conn.execute("""
@@ -123,7 +152,10 @@ def view(center, *, mode, q="", event="", session="", topic="", scope="", state=
                     "rows": [{**_part(c), "count": len(c["sources"]), "summary": c["summary"]}
                              for c in cards[offset:offset+PAGE]]}
         if mode == "turns":
-            header["scopes"] = [r[0] for r in conn.execute("SELECT DISTINCT scope FROM turn_index ORDER BY scope")]
+            header["scopes"] = [r[0] for r in conn.execute("""
+                SELECT scope FROM turn_index WHERE completion<>'work'
+                UNION SELECT json_extract(p.body,'$.scope') FROM topic_parts p
+                JOIN turn_index t ON p.turn=t.id WHERE t.completion='work' ORDER BY 1""")]
             total, rows = _turns(conn, q, scope, session, topic, state, offset)
         else:
             header["scopes"] = []
@@ -131,6 +163,7 @@ def view(center, *, mode, q="", event="", session="", topic="", scope="", state=
             params = [q, q] if q else []
             total = conn.execute("SELECT count(*) FROM memory_events" + match, params).fetchone()[0]
             rows = [{"id": eid, "kind": kind, "ts": ts, "actor": actor} for eid, kind, ts, actor in conn.execute(
-                "SELECT event_id,kind,ts,actor FROM memory_events" + match + " ORDER BY rowid DESC LIMIT ? OFFSET ?",
-                [*params, PAGE, offset])]
+                """SELECT event_id,CASE WHEN kind='session_note' AND json_extract(payload_json,'$.schema_version')=?
+                   THEN 'work' ELSE kind END,ts,actor FROM memory_events""" + match + " ORDER BY rowid DESC LIMIT ? OFFSET ?",
+                [journal.WORK, *params, PAGE, offset])]
         return {**header, "total": total, "rows": rows}

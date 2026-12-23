@@ -652,8 +652,8 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
         summary = _safe_summary(proposal, meta) or (profile["summary"] if profile else "")
         now = int(time.time())
         mode = "session" if _generic(meta) else "ai"
-        if (not current or not profile or profile["summary"] != summary
-                or previous != identifiers or mode == "session"):
+        # A session TTL refresh without new project information stays local.
+        if not current or not profile or profile["summary"] != summary or previous != identifiers:
             _save(center, db, action, project, source=meta,
                   link={"id": wid, "workspace": meta["workspace"], "device": meta.get("device", ""),
                             "project": link["project"] if current else project, "mode": mode, "score": confidence, "updated": now},
