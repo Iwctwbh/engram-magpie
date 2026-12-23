@@ -136,6 +136,7 @@ class Spaces:
         self.factory, self.start, self.stop = factory, start, stop
         self.lock = threading.RLock()
         self.apps = {}
+        self.primary = None
         self.closed = False
 
     def load(self):
@@ -173,6 +174,7 @@ class Spaces:
                 )
                 app.state.global_options_path = self.ledger.resolve().parent / ".engram-global-options.json"
                 app.state.user_name = name
+                app.state.sync_group = self
                 self.start(app)
                 self.apps[uid] = app
             return self.apps[uid]

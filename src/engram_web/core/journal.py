@@ -14,9 +14,11 @@ from uuid import uuid4
 from engram.domain.codec import event_hash
 from engram.ledger import append_events, iter_ledger_entries, utc_now_iso
 
-from . import activity, automation
+from . import activity, automation, interactions
 
 TURN = "engram.turn/1"
+INTERACTION = "engram.turn/2"
+VERSIONS = (TURN, INTERACTION)
 RECEIPT = "engram.extraction/1"
 ACTOR = "engram-capture"
 SCHEMA = """
@@ -44,16 +46,16 @@ def _source(meta):
             and (k != "session_digest" or re.fullmatch(r"[0-9a-f]{64}", v))}
 
 
-def _turn(row):
+def _turn(row, *, archive=False):
     from .center import digest
-    from .gateway_evidence import clean
+    from .gateway_evidence import MASK, reusable
 
     meta = json.loads(row["body"] or "{}")
     if not isinstance(meta, dict) or not isinstance(row["prompt"], str):
         raise TypeError("采集来源无效")
     source = _source(meta)
     message = row["prompt"].partition("\n\n[Engram evidence]\n")[0]
-    if len(message) > 4000 or not clean(message, 4000):
+    if not reusable(message, 4000):
         raise ValueError("采集内容未通过过滤")
     if row["session"] and "session_digest" not in source:
         session = row["session"]
@@ -64,28 +66,46 @@ def _turn(row):
         **({"turn_scope": meta["_turn_scope"]} if "_turn_scope" in meta else {}),
         "context": source, "received_at": row["created"], "job_key": row["id"],
     }
+    if archive and not row["imported"] and interactions.valid(meta.get("_interaction")):
+        detail = meta["_interaction"]
+        # Keep indexes, labels and all derived knowledge outside this event.
+        payload.update(schema_version=INTERACTION, interaction=detail)
+    if MASK in message or MASK in json.dumps(payload.get("interaction"), ensure_ascii=False):
+        payload["redacted"] = True
     return {"id": row["event_id"], "ts": utc_now_iso(), "parents": None,
             "actor": ACTOR, "kind": "session_note", "payload": payload, "provenance": source}
 
 
-def read_turn(center, key, location):
-    """Read the committed input, never a stale or modified queue copy."""
-    if not location or not location["stored"]:
-        raise ValueError("原始事件尚未入账")
+def read_event(center, location):
+    """Point-read one committed JSONL envelope by its server-only ledger location."""
     chunk = location["chunk"]
     if not chunk or "/" in chunk or "\\" in chunk or ":" in chunk or not chunk.endswith(".jsonl"):
         raise ValueError("原始事件位置无效")
     path = center.state.ledger_dir / chunk
     if path.is_symlink():
         raise ValueError("原始事件位置无效")
-    with path.open("rb") as stream:
-        stream.seek(location["byte_offset"])
-        raw = stream.readline()
-    event = json.loads(raw)
+    try:
+        with path.open("rb") as stream:
+            stream.seek(location["byte_offset"])
+            raw = stream.readline()
+        event = json.loads(raw)
+    except (ValueError, OSError) as exc:
+        raise ValueError("无法读取原始事件，请刷新账本索引") from exc
+    if (not isinstance(event, dict) or not raw.endswith(b"\n") or event.get("id") != location["event_id"]
+            or event.get("hash") != event_hash(event)):
+        raise ValueError("原始事件校验失败")
+    return event
+
+
+def read_turn(center, key, location):
+    """Read the committed input, never a stale or modified queue copy."""
+    if not location or not location["stored"]:
+        raise ValueError("原始事件尚未入账")
+    event = read_event(center, location)
     payload = event["payload"]
-    if (not raw.endswith(b"\n") or event.get("id") != location["event_id"]
-            or event["kind"] != "session_note" or event["actor"] != ACTOR
-            or event.get("hash") != event_hash(event) or payload.get("schema_version") != TURN
+    if (event["kind"] != "session_note" or event["actor"] != ACTOR
+            or payload.get("schema_version") not in VERSIONS
+            or (payload["schema_version"] == INTERACTION and not interactions.valid(payload.get("interaction")))
             or payload.get("job_key") != key or "batch_id" in payload):
         raise ValueError("原始事件校验失败")
     return payload
@@ -94,12 +114,13 @@ def read_turn(center, key, location):
 def flush(center):
     """The extraction worker only consumes jobs whose source passed fsync.
 
-    Register pre-upgrade jobs and promoted local buffers here too. Never
-    include the optional assistant/tool staging area or previous turns.
+    Register pre-upgrade jobs and promoted local buffers here too. Only a
+    separately opted-in, bounded interaction may join the original question.
     """
     with center.journal_lock:
         with center.db() as db:
-            if center.options().learn:
+            options = center.options()
+            if options.learn:
                 for key, in db.execute("""SELECT id FROM jobs WHERE id NOT IN (SELECT id FROM job_events)
                                           AND due>=?""", (time.time() - 86400,)).fetchall():
                     register(db, key)
@@ -119,7 +140,7 @@ def flush(center):
         turns, invalid = [], []
         for row in rows:
             try:
-                turns.append(_turn(row))
+                turns.append(_turn(row, archive=options.archive_context and options.capture_context))
             except (ValueError, TypeError):
                 # Older queues did not use the current content filter. A blocked
                 # item must never reach AI, or hold up unrelated accepted turns.
@@ -157,12 +178,14 @@ def drain(center):
     """Best effort after the HTTP response. A failure leaves the outbox intact."""
     try:
         flush(center)
-    except Exception:  # noqa: BLE001 - the worker retries without sending to AI
+    except Exception as exc:  # noqa: BLE001 - the worker retries without sending to AI
+        if center.busy(exc):
+            return  # The job is durable. Avoid blocking again to log to a locked queue.
         with center.db() as db:
             activity.record(db, "journal", "retry", "原始事件暂未入账，保留队列并自动重试")
 
 
-def finish(db, key, result):
+def finish(db, key, result, *, review=None):
     """Persist the receipt intent atomically with clearing its transport job."""
     row = db.execute("""SELECT e.event_id,g.body FROM job_events e
                         LEFT JOIN gateway_meta g ON g.id=e.id AND g.stage='job'
@@ -170,12 +193,18 @@ def finish(db, key, result):
     if not row:
         return
     eid, meta = row
+    enqueue_receipt(db, eid, json.loads(meta or "{}"), result, review)
+
+
+def enqueue_receipt(db, eid, meta, result, review):
     receipt = {
         "id": "processed-" + uuid4().hex, "parents": None, "ts": utc_now_iso(),
         "kind": "checkpoint", "actor": ACTOR,
-        "provenance": _source(json.loads(meta or "{}")),
+        "provenance": _source(meta),
         "payload": {"schema_version": RECEIPT, "source_event_id": eid, "outcome": result},
     }
+    if review:
+        receipt["payload"].update(review)
     db.execute("INSERT OR IGNORE INTO journal_outbox VALUES(?,?)",
                (receipt["id"], json.dumps(receipt, ensure_ascii=False)))
 
@@ -183,7 +212,7 @@ def finish(db, key, result):
 def _unfinished(center, conn, db, opt):
     """Return only recoverable turns, never an instruction to replay a whole remote ledger."""
     from . import routing, spaces
-    from .gateway_evidence import clean
+    from .gateway_evidence import reusable
 
     owner = getattr(center.state, "user_name", "") or getattr(getattr(center.state, "spaces", None), "owner", "")
     local = {r[0] for r in db.execute("SELECT id FROM jobs UNION SELECT id FROM seen")}
@@ -192,7 +221,7 @@ def _unfinished(center, conn, db, opt):
     rows = conn.execute("""
         SELECT e.event_id,e.payload_json,l.chunk,l.byte_offset
         FROM memory_events e JOIN ledger_locations l USING(event_id)
-        WHERE e.kind='session_note' AND e.actor=? AND json_extract(e.payload_json,'$.schema_version')=?
+        WHERE e.kind='session_note' AND e.actor=? AND json_extract(e.payload_json,'$.schema_version') IN (?,?)
           AND e.event_id NOT IN (
               SELECT json_extract(payload_json,'$.source_event_id') FROM memory_events
               WHERE kind='checkpoint' AND actor=? AND json_extract(payload_json,'$.schema_version')=?
@@ -201,7 +230,7 @@ def _unfinished(center, conn, db, opt):
               SELECT j.value FROM memory_events m,json_each(m.payload_json,'$.source_event_ids') j
               WHERE m.kind='memory_upsert' AND j.type='text')
         ORDER BY e.rowid
-    """, (ACTOR, TURN, ACTOR, RECEIPT))
+    """, (ACTOR, *VERSIONS, ACTOR, RECEIPT))
     for eid, body, chunk, offset in rows:
         p = json.loads(body)
         key, scope, message, source = (p.get(k) for k in ("job_key", "scope", "message", "context"))
@@ -210,7 +239,7 @@ def _unfinished(center, conn, db, opt):
                 or "batch_id" in p or p.get("origin") != "gateway"
                 or not isinstance(scope, str) or not re.fullmatch(r"global|projects/[\w.-]{1,100}", scope)
                 or p.get("turn_scope") not in ("global", scope)
-                or not clean(message, 4000) or len(message) > 4000
+                or not reusable(message, 4000)
                 or not isinstance(source, dict) or _source(source) != source):
             continue
         # Never infer an owner from a restored path, a session or a device.

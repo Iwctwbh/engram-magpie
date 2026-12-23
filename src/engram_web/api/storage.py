@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from engram.ledger import append_lock
 from engram.paths import outbox_root
 
-from ..core import cloud, ledger_sync
+from ..core import cloud, ledger_sync, sync_policy
 from ..core.folder_picker import choose_directory, export_directory
 from ..core.spaces import PANEL_SPACE, needs_setup
 from ._deps import same_origin
@@ -92,6 +92,8 @@ def info(request: Request, refresh: bool = False):
     state = request.app.state
     c = state.center
     opt = c.options()
+    approval = sync_policy.resolve(c, opt)
+    shared = sync_policy.follows(c, opt)
     ledger = Path(state.ledger_dir)
     if refresh:
         state.snapshots.refresh()
@@ -119,6 +121,8 @@ def info(request: Request, refresh: bool = False):
         "first": needs_setup(state),
         "authorized": cloud.secret_path().is_file(),
         "source": c.sync_source(),
+        "shared": shared,
+        "syncProblem": approval.problem,
         "magpie": cloud.magpie_status() if not c.fixed_repo() else {"repo": "", "error": ""},
         "repo": opt.sync_repo,
         "interval": opt.sync_minutes,
@@ -226,7 +230,8 @@ def update(request: Request, cmd: Command):
                 return switch(s, ledger)
             if a == "stop":
                 with c.lock:
-                    c.configure(c.options().model_copy(update={"sync_repo": ""}))
+                    c.configure(c.options().model_copy(update={"sync_repo": "", "sync_policy": "own"}))
+                    c.put("sync_status", "已停止同步")
                 return {"message": "已停止自动同步"}
             if c.fixed_repo():
                 raise ValueError("当前服务由 ENGRAM_SYNC_REPO 指定仓库")
@@ -250,6 +255,8 @@ def update(request: Request, cmd: Command):
                 return {"message": "已连接 " + login}
             if not cmd.repo or cmd.repo != cmd.confirm:
                 raise ValueError("请完整输入目标私库名称")
+            if a == "retarget" and sync_policy.follows(c, c.options()):
+                raise ValueError("请在原账本确认 Magpie 新仓库后重新保存全局设置")
             if cmd.source == "magpie" and a == "restore" and cmd.branch != cloud.BRANCH:
                 raise ValueError("复用 Magpie 时只恢复 Engram 专用分支")
             if c.options().sync_repo and cmd.source != c.sync_source():
@@ -302,7 +309,7 @@ def update(request: Request, cmd: Command):
                     try:
                         c.configure(
                             c.options().model_copy(
-                                update={"sync_repo": cmd.repo, "sync_minutes": cmd.interval}
+                                update={"sync_repo": cmd.repo, "sync_minutes": cmd.interval, "sync_policy": "own"}
                             )
                         )
                     except Exception:

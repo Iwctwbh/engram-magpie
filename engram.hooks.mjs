@@ -236,23 +236,65 @@ function recordReplyModel(reply, ctx) {
     ctx.state.engramMetadata.response_model = model.trim();
 }
 
+// Mask only the Engram copy. Never change the message going to the chat route.
+// Keep these rules aligned with core/gateway_evidence.py. An opaque upstream
+// placeholder cannot serve as evidence or be safely reinjected on another host.
+const masked = "[已脱敏]";
+const optOut = /不要(?:记住|保存|记录|存储)|别(?:记住|记录|保存)|不记录|do not (?:record|save|remember)|don't (?:record|remember|save)/i;
+const credentials = /(?:^|[\s?&"'])(?:authorization|cookie|set-cookie|access_token|signature|x-amz-signature|private_key|client_secret|passwd|pwd|sessionid|refresh_token)["']?\s*[:=]|(?:api[_ -]?key|token|secret|password|密钥|密码)["']?\s*[:=：]|(?:https?|ssh|postgres(?:ql)?|mysql|redis|mongodb):\/\/[^\s/]+:[^\s/]+@/i;
+
+function maskCopy(value) {
+  if (optOut.test(value) || /-----BEGIN .*KEY|data:image\/|<(?:think(?:ing)?|reasoning|system-reminder)\b|<\|(?:analysis\|>|channel\|>analysis)/i.test(value)) return "";
+  const text = value.replace(/\{\{[A-Za-z][\w-]{0,63}_[a-z0-9]{8}\}\}/g, masked)
+    .replace(/\b(?:sk-[\w-]{10,}|github_pat_[\w-]+|gh[pousr]_\w{12,}|AKIA[A-Z0-9]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{6,})\b/g, masked);
+  if (!credentials.test(text) && !/\bBearer\s+\S+/i.test(text))
+    return text.replaceAll(masked,"").trim() ? text : "";
+  // Treat a credential assignment as a whole line. Ambiguous multiline
+  // secrets, folded headers and keys with no value fail closed.
+  const lines = text.split(/\r?\n/);
+  for (let i=0; i<lines.length; i++) {
+    if (credentials.test(lines[i]) || /\bBearer\s+\S+/i.test(lines[i])) {
+      if (/[:=：]\s*["']?\s*$/.test(lines[i]) || /\\\s*$/.test(lines[i]) ||
+          (lines[i+1] && /^\s/.test(lines[i+1]))) return "";
+      lines[i] = masked;
+    }
+  }
+  return lines.some(line=>line.replaceAll(masked,"").trim()) ? lines.join("\n") : "";
+}
+
 // Never serialize whole replies, reasoning blocks, tool arguments, images or
 // transcripts. Only visible text and the trailing batch of actual tool results
 // can leave the hook, and only after the paired backend has opted this user in.
 function excerpt(value, limit) {
   if (typeof value !== "string") return "";
+  value = maskCopy(value);
+  if (/<(?:think(?:ing)?|reasoning|system-reminder)\b|<\|(?:analysis\|>|channel\|>analysis)|(?:https?|ssh|postgres(?:ql)?|mysql|redis|mongodb):\/\/[^\s/]+:[^\s/]+@|(?:^|[\s?&])(?:authorization|cookie|set-cookie|access_token|signature|x-amz-signature|private_key|client_secret|passwd|pwd|sessionid|refresh_token)["']?\s*[:=]\s*\S+|\b(?:AKIA[A-Z0-9]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{6,})\b/i.test(value)) return "";
   if (/\[engram-(?:context|internal)\]|data:image\/|-----BEGIN .*KEY|Bearer\s+\S+|sk-[\w-]{10,}|github_pat_|gh[pousr]_\w{12,}|(?:api[_ -]?key|token|secret|password|密钥|密码)["']?\s*[:=：]/i.test(value)) return "";
   return value.trim().slice(0, limit);
 }
 
-function visibleText(value, limit) {
-  if (typeof value === "string") return excerpt(value, limit);
-  if (!Array.isArray(value)) return "";
-  return value.filter(p => !p?.thought && (!p?.type || ["text","output_text"].includes(p.type)))
-    .map(p => excerpt(p?.text, limit)).filter(Boolean).join("\n").slice(0, limit);
+function visible(value, limit) {
+  const parts = typeof value === "string" ? [value] : Array.isArray(value) ?
+    value.filter(p => !p?.thought && (!p?.type || ["text","output_text"].includes(p.type)))
+      .map(p => p?.text).filter(t => typeof t === "string") : [];
+  const raw = parts.join("\n");
+  // Guard against credentials broken across adjacent provider text blocks.
+  const joined = parts.join("");
+  if (parts.length > 1) {
+    // A complete secret in one block must not obscure a second credential
+    // split over other blocks. Check the joined stream before clipping it.
+    const remaining = parts.map(maskCopy).join("");
+    if (optOut.test(raw) || optOut.test(joined) || maskCopy(remaining) !== remaining ||
+        parts.some((p,i)=> i+1 < parts.length && p.trim() && !maskCopy(p)))
+      return {text:"",filtered:true,truncated:false};
+  }
+  const safe = parts.map(p => excerpt(p,limit+1)).filter(Boolean).join("\n");
+  const out = excerpt(safe, limit).replace(/[\uD800-\uDBFF]$/, "");
+  return {text: out, filtered: !!raw.trim() && (!out || safe.includes(masked) ||
+    parts.some(p=>p.trim() && !maskCopy(p))), truncated:safe.length>limit};
 }
 
-function replyText(reply) {
+function replyText(reply, archive) {
   const message = reply?.choices?.[0]?.message;
   const output = reply?.output ?? reply?.response?.output;
   const content = Array.isArray(output)
@@ -260,10 +302,10 @@ function replyText(reply) {
       .flatMap(p => Array.isArray(p.content) ? p.content : [])
     : message?.content ?? reply?.content ?? reply?.candidates?.[0]?.content?.parts ??
       reply?.output_text ?? reply?.text;
-  return visibleText(content, 2400);
+  return visible(content, archive ? 8000 : 2400);
 }
 
-function callIds(reply) {
+function toolCalls(reply) {
   const blocks = [
     ...(reply?.output ?? reply?.response?.output ?? []),
     ...(reply?.choices?.[0]?.message?.tool_calls ?? []),
@@ -271,8 +313,23 @@ function callIds(reply) {
     ...(reply?.candidates?.[0]?.content?.parts ?? []),
   ];
   return blocks.filter(b => b?.functionCall || ["function_call","custom_tool_call","function","tool_use"].includes(b?.type))
-    .map(b => b.call_id ?? b.functionCall?.id ?? b.id)
-    .filter(id => typeof id === "string" && id && id.length <= 300).slice(0, 32);
+    .map(b => {
+      const id = b.call_id ?? b.functionCall?.id ?? b.id;
+      const name = b.name ?? b.function?.name ?? b.functionCall?.name;
+      return {id: typeof id === "string" && id.length <= 300 ? id : "",
+        name: typeof name === "string" && /^[\w.-]{1,100}$/.test(name) ? excerpt(name, 100) : ""};
+    }).slice(0, 33);
+}
+
+function completion(reply, ctx) {
+  if (!reply || typeof reply !== "object") return "incomplete";
+  const status = reply?.status ?? reply?.response?.status;
+  const reason = reply?.choices?.[0]?.finish_reason ?? reply?.stop_reason ?? reply?.candidates?.[0]?.finishReason;
+  if (["cancelled","canceled"].includes(status)) return "interrupted";
+  if (status === "failed" || reply?.error || reason === "error") return "error";
+  if (!ctx.success || status === "incomplete" || ["length","max_tokens","MAX_TOKENS","content_filter"].includes(reason))
+    return "incomplete";
+  return "success";
 }
 
 function trailingResults(input, end) {
@@ -281,17 +338,17 @@ function trailingResults(input, end) {
   for (let i = end; i >= 0 && results.length < 32; i--) {
     const item = input[i];
     if (item?.role === "tool") {
-      results.push([item.tool_call_id, item.content]);
+      results.push([item.tool_call_id, item.content, item.is_error === true || item.status === "error"]);
     } else if (["function_call_output","custom_tool_call_output"].includes(item?.type)) {
-      results.push([item.call_id, item.output]);
+      results.push([item.call_id, item.output, item.status === "failed" || item.status === "error"]);
     } else {
       const parts = item?.content ?? item?.parts;
       if (!Array.isArray(parts)) break;
       for (const part of parts) {
-        if (part?.type === "tool_result") results.push([part.tool_use_id, part.content]);
+        if (part?.type === "tool_result") results.push([part.tool_use_id, part.content, part.is_error === true]);
         else if (part?.functionResponse) {
           const response = part.functionResponse;
-          results.push([response.id, response.response?.output ?? response.response?.text]);
+          results.push([response.id, response.response?.output ?? response.response?.text, !!response.response?.error]);
         }
       }
       break;
@@ -448,7 +505,8 @@ export async function onRequest(body, ctx) {
       typeof id !== "string" || !id || id.length > 300))) return;
   ctx.state.engramKey = ctx.key.id;
   ctx.state.engramMetadata = metadata(ctx, body);
-  const bridgeQuery = userTurn ? query : "[engram-session]";
+  const bridgeQuery = userTurn ? excerpt(query,4000) : "[engram-session]";
+  if (!bridgeQuery) return;
   // Do not arm the offline text-only fallback for an unmatched tool result.
   const config = await connection(userTurn ? ctx : {...ctx, state: {}}, bridgeQuery);
   if (!config) return;
@@ -464,18 +522,30 @@ export async function onRequest(body, ctx) {
       ctx.state.engram = bridgeQuery;
       ctx.state.engramTurn = match.turn;
       ctx.state.engramContext = true;
-      ctx.state.engramEvents = results.map(([,value]) => visibleText(value, 1600)).filter(Boolean).slice(0,8);
+      ctx.state.engramArchive = match.archive_context === true;
+      const batch = results.slice(0,8).map(([call_id,value,error]) => {
+        const {text,filtered,truncated} = visible(value, 1600);
+        const state = error ? "error" : text ? "observed" : filtered ? "filtered" : "missing";
+        return {call_id,text,state,truncated:truncated || (!!text && filtered)};
+      });
+      if (ctx.state.engramArchive) {
+        ctx.state.engramResults = batch;
+        ctx.state.engramOmitted = results.length > batch.length;
+      } else {
+        ctx.state.engramEvents = batch.filter(x => x.state === "observed").map(x => x.text);
+      }
     } catch {
       // An unpaired continuation must never be learned as a user message.
     }
     return;
   }
-  ctx.state.engram = query;
+  ctx.state.engram = bridgeQuery;
   try {
     const prior = ctx.state.engramMetadata.session ? "" : precedingUser(input, query, end);
-    const result = await bridge("recall", query, ctx, config, prior ? {previous_user: prior} : {});
+    const result = await bridge("recall", bridgeQuery, ctx, config, prior ? {previous_user: prior} : {});
     if (/^[0-9a-f]{32}$/.test(result?.log_ref || "")) ctx.state.engramLogRef = result.log_ref;
     ctx.state.engramContext = result?.capture_context === true;
+    ctx.state.engramArchive = ctx.state.engramContext && result?.archive_context === true;
     if (!result?.context) {
       ctx.report?.("empty", 0);
       return;
@@ -503,7 +573,8 @@ export async function onRequest(body, ctx) {
 }
 
 export async function onResponse(reply, ctx) {
-  if (!ctx?.success || !ctx.state?.engram || !allowedKey(ctx) ||
+  if ((!ctx?.success && !(ctx?.success === false && ctx.state?.engramArchive)) ||
+      !ctx?.state?.engram || !allowedKey(ctx) ||
       ctx.key.id !== ctx.state.engramKey || ctx.key.name !== ctx.state.engramMetadata?.key_name) return;
   try {
     recordReplyModel(reply, ctx);
@@ -514,19 +585,30 @@ export async function onResponse(reply, ctx) {
             config.pid !== ctx.state.engramPid)) return;
       const extra = ctx.state.engramLogRef ? {log_ref: ctx.state.engramLogRef} : {};
       if (ctx.state.engramContext) {
+        const archive = ctx.state.engramArchive;
         if (ctx.state.engramTurn) {
           extra.turn = ctx.state.engramTurn;
-          extra.events = ctx.state.engramEvents;
+          if (archive) extra.results = ctx.state.engramResults;
+          else extra.events = ctx.state.engramEvents;
         }
-        const calls = callIds(reply);
-        if (calls.length && ctx.state.engramMetadata.session) {
+        const calls = toolCalls(reply);
+        const answer = replyText(reply, archive);
+        if (archive) {
+          extra.completion = completion(reply, ctx);
+          extra.reply = answer.text;
+          extra.reply_filtered = answer.filtered;
+          extra.reply_truncated = answer.truncated;
+          extra.tools_truncated = !!ctx.state.engramOmitted || calls.length > 8;
+          extra.call_names = calls.slice(0,32).map(c=>c.name);
+        }
+        if (calls.length && calls.length <= 32 && calls.every(c=>c.id) &&
+            ctx.state.engramMetadata.session && (!archive || extra.completion === "success")) {
           const staged = await bridge("evidence", ctx.state.engram, ctx, config, {
-            ...extra, evidence_action: extra.turn ? "append" : "begin", call_ids: calls,
+            ...extra, evidence_action: extra.turn ? "append" : "begin", call_ids: calls.map(c=>c.id),
           });
           if (staged?.state === "staged" || extra.turn) return;
-        } else {
-          extra.reply = replyText(reply);
-        }
+        } else if (!archive) extra.reply = answer.text;
+        if (archive && calls.length && extra.completion === "success") extra.completion = "incomplete";
       }
       ctx.state.engramCapture = extra;
       const result = await bridge("capture", ctx.state.engram, ctx, config, extra);
@@ -536,6 +618,7 @@ export async function onResponse(reply, ctx) {
   } catch {
     // A timed-out capture can be retried safely using the same event digest.
   }
+  if (!ctx.success && !ctx.state.engramCapture) return;
   if (ctx.state.engramTurn && !ctx.state.engramCapture) return;
   if (!await fallback(ctx).catch(() => false)) ctx.report?.("unavailable", 0);
 }

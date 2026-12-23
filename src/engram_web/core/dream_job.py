@@ -165,6 +165,11 @@ class DreamJob(BaseJob):
             try:
                 pkg, status, reason = package_state(
                     Path(self.ledger), self.derived, snap)
+                work = None
+                if status == "fresh" and isinstance(pkg, dict) and pkg.get("id") == expected_package:
+                    from .topic_report import publish
+
+                    work = publish(snap, self.derived, run_id=run_id)
             finally:
                 self.snapshots.release(snap)
             if status != "fresh" or not isinstance(pkg, dict):
@@ -179,6 +184,7 @@ class DreamJob(BaseJob):
                 "content_digest": pkg.get("content_digest"),
                 "package_status": status,
                 "snapshot_fingerprint": snap.fingerprint,
+                "work": work,
             }
             self._write_manifest_graph_stage(
                 run_id, started_at=started, status="ok", ended_at=ended,

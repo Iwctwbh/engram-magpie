@@ -1,0 +1,136 @@
+"""Read the selected account's committed turns, topic cards and ledger ancestry."""
+import json
+
+from . import journal, topic_report
+
+PAGE = 20
+
+
+def _part(card):
+    return {k: card[k] for k in ("id", "scope", "ticket", "title", "status", "kind", "updated", "sessions")}
+
+
+def _raw(center, conn, event):
+    row = conn.execute("""
+        SELECT l.chunk,l.line,l.byte_offset
+        FROM memory_events e JOIN ledger_locations l USING(event_id) WHERE e.event_id=?""", (event,)).fetchone()
+    if row:
+        envelope = journal.read_event(center, {"event_id": event, "chunk": row[0], "byte_offset": row[2]})
+        return {"id": event, "kind": envelope["kind"], "event": envelope, "chunk": row[0], "line": row[1]}
+    raise ValueError("本账本没有找到此事件")
+
+
+def _memory_links(conn, ids):
+    return [{"id": mid, "text": text, "scope": scope, "status": status}
+            for mid, text, scope, status in conn.execute("""
+                SELECT n.memory_id,n.text,n.scope,n.status FROM memory_nodes n
+                WHERE EXISTS (SELECT 1 FROM json_each(n.payload_json,'$.source_event_ids') j
+                              WHERE j.value IN (SELECT value FROM json_each(?)))
+                ORDER BY n.sequence DESC LIMIT 30""", (json.dumps(ids),))]
+
+
+def _details(center, snap, mode, event):
+    conn = snap.conn
+    if mode == "topics":
+        card = snap.topics.get(event)
+        if not card:
+            raise ValueError("主题已更新，请刷新")
+        related = sorted(topic_report.relations(snap).get(event, ()))[:12]
+        return {**_part(card), "points": card["points"], "count": len(card["sources"]),
+                "related": [_part(snap.topics[tid]) for tid in related],
+                "memories": _memory_links(conn, card["sources"])}
+    raw = _raw(center, conn, event)
+    if mode == "all":
+        return raw
+    p = raw["event"]["payload"]
+    info = conn.execute("""SELECT t.refs,t.session,r.outcome,r.receipt,r.replay,r.count
+        FROM turn_index t LEFT JOIN turn_reviews r ON r.turn=t.id WHERE t.id=?""", (event,)).fetchone()
+    if not info:
+        raise ValueError("找不到原始对话事件")
+    cards = [_part(snap.topics[tid]) for tid, in conn.execute(
+        "SELECT DISTINCT id FROM topic_links WHERE source=?", (event,)) if tid in snap.topics]
+    return {"id": event, "message": p["message"], "context": p["context"],
+            "scope": p["scope"], "ts": p["received_at"], "session": info[1], "origin": p["origin"],
+            "interaction": p.get("interaction"), "redacted": p.get("redacted", False),
+            "reviews": info[5] or 0, "outcome": json.loads(info[2]) if info[2] else None,
+            "refs": json.loads(info[0]), "receipt": info[3], "replay": bool(info[4]),
+            "chunk": raw["chunk"], "line": raw["line"], "topics": cards,
+            "memories": _memory_links(conn, [event])}
+
+
+def _turns(conn, q, scope, session, topic, state, offset):
+    where, params = ["1=1"], []
+    for field, value in (("t.scope", scope), ("t.session", session)):
+        if value:
+            where.append(field + "=?")
+            params.append(value)
+    if topic:
+        where.append("EXISTS(SELECT 1 FROM topic_links WHERE source=t.id AND id=?)")
+        params.append(topic)
+    if q:
+        where.append("(instr(lower(e.payload_json),lower(?))>0 OR instr(t.id,?)>0)")
+        params.extend((q, q))
+    if state == "incomplete":
+        where.append("t.completion NOT IN ('question','success')")
+    elif state == "no_facts":
+        where.append("r.outcome IN ('\"no_facts\"','\"filtered\"')")
+    elif state == "unprocessed":
+        where.append("r.turn IS NULL")
+    elif state == "linked":
+        where.append("EXISTS(SELECT 1 FROM topic_links WHERE source=t.id)")
+    elif state == "archived":
+        where.append("t.completion<>'question'")
+    elif state:
+        raise ValueError("请选择有效的事件类型")
+    statement = """ FROM turn_index t JOIN memory_events e ON e.event_id=t.id
+                 LEFT JOIN turn_reviews r ON r.turn=t.id WHERE """ + " AND ".join(where)
+    total = conn.execute("SELECT count(*)" + statement, params).fetchone()[0]
+    return total, [
+        {"id": eid, "scope": sc, "ts": ts, "completion": status, "title": json.loads(payload)["message"][:180],
+         "context": json.loads(payload)["context"], "outcome": json.loads(result) if result else None,
+         "linked": count, "replay": bool(replayed), "session": sid}
+        for eid, sc, ts, status, payload, result, count, replayed, sid in conn.execute("""
+            SELECT t.id,t.scope,t.ts,t.completion,e.payload_json,r.outcome,
+                   (SELECT count(DISTINCT id) FROM topic_links WHERE source=t.id),r.replay,t.session"""
+            + statement + " ORDER BY t.seq DESC LIMIT ? OFFSET ?", [*params, PAGE, offset])]
+
+
+def view(center, *, mode, q="", event="", session="", topic="", scope="", state="", offset=0, refresh=False):
+    """Pagination and event detail are distinct; never preload answer or tool bodies into a list."""
+    if refresh:
+        center.state.snapshots.refresh()
+    with center.state.snapshots.lease() as snap:
+        if event:
+            return _details(center, snap, mode, event)
+        conn = snap.conn
+        q = q.strip()
+        header = {"pageSize": PAGE, "events": conn.execute("SELECT count(*) FROM memory_events").fetchone()[0],
+                  "topics": len(snap.topics),
+                  "turns": conn.execute("SELECT count(*) FROM turn_index").fetchone()[0],
+                  "fingerprint": snap.fingerprint}
+        if mode == "topics":
+            cards = list(snap.topics.values())
+            header["scopes"] = sorted({c["scope"] for c in cards})
+            if state:
+                cards = [c for c in cards if c["status"] == state or c["kind"] == state]
+            if scope:
+                cards = [c for c in cards if c["scope"] == scope]
+            if q:
+                cards = [c for c in cards if q.casefold() in c["summary"].casefold()
+                         or q in c["id"] or any(q.casefold() in p["text"].casefold() for p in c["points"])]
+            cards.sort(key=lambda c: (-c["updated"], c["id"]))
+            return {**header, "total": len(cards),
+                    "rows": [{**_part(c), "count": len(c["sources"]), "summary": c["summary"]}
+                             for c in cards[offset:offset+PAGE]]}
+        if mode == "turns":
+            header["scopes"] = [r[0] for r in conn.execute("SELECT DISTINCT scope FROM turn_index ORDER BY scope")]
+            total, rows = _turns(conn, q, scope, session, topic, state, offset)
+        else:
+            header["scopes"] = []
+            match = " WHERE instr(lower(payload_json),lower(?))>0 OR instr(lower(event_id||kind||actor),lower(?))>0" if q else ""
+            params = [q, q] if q else []
+            total = conn.execute("SELECT count(*) FROM memory_events" + match, params).fetchone()[0]
+            rows = [{"id": eid, "kind": kind, "ts": ts, "actor": actor} for eid, kind, ts, actor in conn.execute(
+                "SELECT event_id,kind,ts,actor FROM memory_events" + match + " ORDER BY rowid DESC LIMIT ? OFFSET ?",
+                [*params, PAGE, offset])]
+        return {**header, "total": total, "rows": rows}

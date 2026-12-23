@@ -126,6 +126,16 @@ def magpie_status():
 
 
 _borrowed = ContextVar("engram_magpie_sync", default=None)
+_manual = ContextVar("engram_shared_github_key", default=None)
+
+
+@contextmanager
+def manual_key(key):
+    mark = _manual.set(key)
+    try:
+        yield
+    finally:
+        _manual.reset(mark)
 
 
 @contextmanager
@@ -184,6 +194,8 @@ def save_token(token):
 def token():
     if cfg := _borrowed.get():
         return cfg.key
+    if key := _manual.get():
+        return key
     if not secret_path().is_file():
         raise ls.SyncError("请先连接 GitHub")
     if os.name == "nt":

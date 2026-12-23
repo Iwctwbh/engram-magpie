@@ -138,7 +138,7 @@ def create_app(ledger_dir: Path,
     app.state.dream_job = DreamJob(ledger_dir, app.state.derived_root,
                                    snapshots=snapshots)
     app.state.deepdream_job = DeepDreamJob(ledger_dir,
-                                           app.state.derived_root)
+                                           app.state.derived_root, snapshots=snapshots)
     app.state.server_version = __version__
     app.state.dream_job.config_path = config_path
     app.state.deepdream_job.config_path = config_path
@@ -164,6 +164,8 @@ def create_app(ledger_dir: Path,
         # Only state and workers are needed. Routes are shared by the owner app.
         return app
     app.state.spaces = Spaces(ledger_dir, create_app, _start, _stop)
+    app.state.spaces.primary = app.state
+    app.state.sync_group = app.state.spaces
     app.state.user_name = app.state.spaces.owner
     app.include_router(panel.admin_router)
     app.include_router(center.router)

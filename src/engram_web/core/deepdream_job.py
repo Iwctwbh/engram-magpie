@@ -37,8 +37,9 @@ class DeepDreamJob(BaseJob):
     dedup_steps = False
     stage_since_on_change = False
 
-    def __init__(self, ledger, derived):
+    def __init__(self, ledger, derived, snapshots=None):
         super().__init__(ledger, derived)
+        self.snapshots = snapshots
         self._cancel = Event()
 
     def _now(self) -> str:
@@ -98,6 +99,12 @@ class DeepDreamJob(BaseJob):
                     progress=self._progress, backend=backend)
             else:
                 result = deepdream.run_consolidate(self.ledger, **kwargs)
+            if self.snapshots and result.get("status") not in ("failed", "outdated", "cancelled"):
+                from .topic_report import publish
+
+                self.snapshots.refresh()
+                with self.snapshots.lease() as snap:
+                    result["work"] = publish(snap, self.derived, audit=True, run_id=result.get("run_id"))
             with self.lock:
                 if result.get("status") == "backup-failed":
                     self.state.update(

@@ -51,7 +51,7 @@ def synced(db, result, target):
 
 
 def _link(event, source, links):
-    if source.get("_turns") or source.get("_results") or source.get("_appended"):
+    if source.get("_turns") or source.get("_results") or source.get("_appended") or source.get("_topic_refs"):
         from .center import digest
 
         # A matching capture may attach a turn after the recall was displayed.
@@ -115,7 +115,7 @@ def preview(center, ref):
 
     from .center import digest
     from .gateway_evidence import clean
-    from .journal import ACTOR, TURN, read_turn
+    from .journal import ACTOR, VERSIONS, read_turn
 
     links = {}
     timeline(center, links)
@@ -159,10 +159,21 @@ def preview(center, ref):
                 turn_data = read_turn(center, location["id"], location)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        if turn_data.get("schema_version") == TURN:
+        if turn_data.get("schema_version") in VERSIONS:
             add("用户消息", turn_data.get("message"))
+            from .interactions import valid
+
+            detail = turn_data.get("interaction")
+            if valid(detail):
+                for item in detail["tools"]:
+                    add(item["name"] or "工具结果", item["text"])
+                add("可见回答" if detail["completion"] == "success" else "回答片段", detail["reply"])
     with center.state.snapshots.lease() as snap:
         now = datetime.now(UTC)
+        for tid, rev in link.get("_topic_refs", ()):
+            card = snap.topics.get(tid)
+            if card and card["rev"] == rev:
+                add("工作主题", card["summary"], card["scope"])
         for field, label in (("_results", "检索匹配"), ("_appended", "附加核心摘要")):
             for mid, revision in link.get(field, ()):
                 row = snap.conn.execute("""SELECT scope,text,valid_from,valid_until FROM memory_nodes

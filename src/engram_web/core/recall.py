@@ -174,6 +174,12 @@ def _topic(center, opt, scope, source, text, previous):
         follow = False  # A different unknown identifier is not the previous project.
     switch = _bare_comparison(comparison, matches, names, aliases)
     via = "named"
+    if not matches and scope == routing.PERSONAL and not source.get("workspace"):
+        from .topics import discover
+
+        identified = discover(center, opt, text, aliases, blocked)
+        if identified:
+            matches, via = {identified}, "evidence"
     sid = source.get("session_digest")
     if (not sid and (not matches or switch) and follow and previous
             and not sensitive(previous) and not is_background_prompt(previous)):
@@ -223,6 +229,14 @@ def plan(center, opt, scope, source, text, previous=""):
         scope = routing.PROJECT + topic
         source = {**source, "workspace": ""}
     scopes = routing.layers(center, opt, scope, source)
+    if not topic and not current and not source.get("workspace"):
+        from .topics import session_scope
+
+        local = session_scope(source, opt)
+        if local:
+            with center.state.snapshots.lease() as snap:
+                if any(c["scope"] == local for c in snap.topics.values()):
+                    scopes.append(local)
     roots = tuple(s for s in scopes if routing.project_part(s) and
                   not routing.project_part(s).startswith("projects/ws-"))
     intro = intro or bool(_introduction(text) and _CURRENT.search(text))

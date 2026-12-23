@@ -408,7 +408,9 @@ def tick(center, opt, epoch):
             except StaleProjectionError:
                 center.state.snapshots.refresh()
                 _write(center, run, prepared, results, answers, opt)
-    except Exception as exc:  # noqa: BLE001 - never expose provider errors, source or credentials
+    except Exception as exc:
+        if center.busy(exc):
+            raise
         with center.lock, center.db() as db:
             if _read(db) != run:
                 return

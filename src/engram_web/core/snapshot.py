@@ -124,6 +124,7 @@ class Snapshot:
     adjacency: dict[str, list[tuple[str, dict]]] = field(default_factory=dict)
     nodes_by_id: dict[str, dict] = field(default_factory=dict)
     all_nodes_by_id: dict[str, dict] = field(default_factory=dict)
+    topics: dict[str, dict] = field(default_factory=dict)
     # lease bookkeeping (review §13.2): guarded by the owning Snapshots
     # lock. A leased snapshot's connection stays open across ANY number
     # of refreshes; an unleased retired one is reclaimed immediately.
@@ -315,7 +316,7 @@ class Snapshots:
         result["checkpoint"]["chunks"] = checkpoint.chunk_records(self.ledger_dir, stats)
         return result
 
-    def refresh(self) -> Snapshot:
+    def refresh(self, *, force=False) -> Snapshot:
         # Only one builder may run at once. Without this lock an older build
         # can finish after a newer one and replace the live snapshot.
         with self._lock:
@@ -329,7 +330,7 @@ class Snapshots:
             published = False
             try:
                 result = None
-                if previous:
+                if previous and not force:
                     self.acquire(previous)
                     try:
                         result = self._journal_delta(conn, previous)
@@ -361,6 +362,9 @@ class Snapshots:
                 )
                 _build_graph(conn, snap, self.ledger_dir,
                              derived_override=self.derived_root)
+                from . import topics
+
+                snap.topics = topics.project(conn)
                 # The builder owns the connection until publication succeeds.
                 # A concurrent close invalidates this private generation.
                 snap.conn = _SharedConn(conn)

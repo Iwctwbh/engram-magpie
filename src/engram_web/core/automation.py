@@ -45,9 +45,10 @@ def schedule(center, enabled, *, learning=True):
     """Claim legacy gateway candidates only. The HTTP settings path never calls AI."""
     from . import gateway_evidence
 
-    allow_context = gateway_evidence.enabled(center.options())
+    opt = center.options()
+    allow_context = gateway_evidence.enabled(opt)
     with center.db() as db:
-        gateway_evidence.purge(db, active=allow_context)
+        gateway_evidence.purge(db, active=allow_context, archive=allow_context and opt.archive_context)
         if enabled and learning:
             db.execute("DELETE FROM recent_turns WHERE ts<?", (time.time() - 1800,))
             db.execute("""UPDATE gateway_meta SET body=json_remove(body,'$._prior','$._prior_until')
@@ -97,9 +98,12 @@ def observe(db, row, reason, decision=None, *, retry=False, wake=None):
 
 def tick(center, opt, epoch):
     """Reconsider at most one existing candidate per tick, outside all locks."""
+    from .gateway_evidence import expire
+
     with center.lock:
         if opt != center.options() or epoch != center._learning_epoch:
             return
+        expire(center, opt)
         schedule(center, opt.confirm, learning=opt.learn)
         if not (opt.confirm and opt.learn):
             return
@@ -139,7 +143,9 @@ def tick(center, opt, epoch):
                 ).fetchone():
                     return
             resolve(center, mid, decision, fields)
-    except Exception:  # noqa: BLE001 - isolate individual model/ledger failures, retaining the candidate
+    except Exception as exc:
+        if center.busy(exc):
+            raise
         # Never swallow a model/ledger failure or put an exception containing
         # provider data in the UI. Persist the retry time across restarts.
         with center.lock, center.db() as db:

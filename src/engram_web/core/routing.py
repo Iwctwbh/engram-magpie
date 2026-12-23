@@ -187,30 +187,42 @@ def _mentioned(value, texts):
 def _ledger_projects(center, *, active=False):
     """Names only. Old ledgers may have project scopes with no local directory entry."""
     with center.state.snapshots.lease() as snap:
-        return {project_part(scope).removeprefix(PROJECT).partition("/")[0] for scope, in snap.conn.execute(
+        names = {project_part(scope).removeprefix(PROJECT).partition("/")[0] for scope, in snap.conn.execute(
             "SELECT DISTINCT scope FROM memory_nodes WHERE (scope GLOB 'projects/*' "
             "OR scope GLOB 'devices/*/projects/*')"
             + (" AND status='active'" if active else "")
         )}
+        names.update(c["scope"].removeprefix(PROJECT) for c in snap.topics.values()
+                     if c["scope"].startswith(PROJECT))
+        return names
 
 
-def _save(center, db, action, project, *, wid="", alias="", source=None):
-    """Journal the validated delta before the local directory transaction commits."""
+def _save(center, db, action, project, *, link=None, profile=None, alias="", source=None):
+    """Commit JSONL before taking the queue's writer lock to update the directory.
+
+    Callers serialize route changes with center.lock. Ledger validation / fsync can
+    take seconds on a NAS. Captures, sync and activity writes must not wait on it.
+    """
+    if db.in_transaction:
+        raise RuntimeError("Route projection must not hold a transaction during append")
     payload = {"schema_version": LINK_SCHEMA, "action": action, "project": project}
     if alias:
         payload["alias"] = alias
-    if wid:
-        payload["link"] = dict(db.execute("SELECT * FROM project_links WHERE id=?", (wid,)).fetchone())
+    if link:
+        payload["link"] = link
     payload["profiles"] = [
         {**dict(r), "anchors": json.loads(r["anchors"])}
         for r in db.execute("SELECT * FROM project_profiles WHERE project IN (?,?) ORDER BY project",
                             (project, alias))
     ]
+    if profile:
+        payload["profiles"] = [profile]
     if source and source.get("_source_event_id"):
         payload["source_event_id"] = source["_source_event_id"]
     event = {"id": make_event_id("project_link"), "kind": "project_link", "ts": utc_now_iso(),
              "actor": "engram-routing", "parents": None, "payload": payload}
     append_events(center.state.ledger_dir, [event])
+    _replay_link(db, payload)
     db.execute("INSERT OR REPLACE INTO settings VALUES('last_route_event',?)", (event["id"],))
 
 
@@ -446,6 +458,7 @@ def layers(center, opt, scope, meta):
     if pending:
         marks = ",".join("?" for _ in pending)
         with center.state.snapshots.lease() as snap:
+            selected.extend(c["scope"] for c in snap.topics.values() if c["scope"] in pending)
             selected.extend(r[0] for r in snap.conn.execute(
                 f"SELECT DISTINCT scope FROM memory_nodes WHERE status='active' AND scope IN ({marks})",
                 pending,
@@ -558,10 +571,17 @@ def _merge(db, opt, plan, proposal, anchors, meta, confidence):
     common = previous.intersection(shared)
     if len(common) < 2 or not any(len(tag) >= 5 for tag in common):
         return ""
-    db.execute("INSERT INTO project_aliases VALUES(?,?,?)", (current, target, int(time.time())))
-    record(db, "route", "merge", f"已将 {current} 归入 {target}，保留原账本记录",
-           PROJECT + target, meta=meta, score=confidence)
     return target
+
+
+def historical_project(plan, proposal, meta, message, evidence):
+    """History can refer to a known project without binding the workspace today."""
+    if plan["fixed"] or plan["current"] or not isinstance(proposal, dict):
+        return plan["current"]
+    confidence = proposal.get("confidence")
+    if (proposal.get("action") == "match" and type(confidence) in (int, float) and .93 <= confidence <= 1):
+        return _choice(plan, proposal, _evidence(proposal, message, evidence, meta))[0]
+    return ""
 
 
 def assign(center, opt, plan, proposal, meta, message, evidence):
@@ -570,9 +590,9 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
     wid = workspace_id(meta)
     if not wid or plan["fixed"]:
         return current
-    with center.db() as db:
-        db.execute("DELETE FROM project_links WHERE mode='session' AND updated<?", (time.time() - 1800,))
-        link = db.execute("SELECT * FROM project_links WHERE id=?", (wid,)).fetchone()
+    with center.lock, center.db() as db:
+        link = db.execute("""SELECT * FROM project_links WHERE id=?
+                             AND (mode!='session' OR updated>=?)""", (wid, time.time() - 1800)).fetchone()
         if link:
             actual = _aliases(db, opt).get(link["project"], link["project"])
             if link["mode"] == "fixed" or actual != current:
@@ -593,6 +613,8 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
                 joined = _merge(db, opt, plan, proposal, anchors, meta, confidence)
                 if joined:
                     _save(center, db, "merge", joined, alias=current, source=meta)
+                    record(db, "route", "merge", f"已将 {current} 归入 {joined}，保留原账本记录",
+                           PROJECT + joined, meta=meta, score=confidence)
                 else:
                     record(db, "route", "defer", "共同标识不足或存在指定规则，保留两个项目",
                            PROJECT + current, meta=meta, score=confidence)
@@ -629,15 +651,17 @@ def assign(center, opt, plan, proposal, meta, message, evidence):
         identifiers = list(dict.fromkeys([*previous, *anchors]))[:6]
         summary = _safe_summary(proposal, meta) or (profile["summary"] if profile else "")
         now = int(time.time())
-        db.execute("INSERT OR REPLACE INTO project_profiles VALUES(?,?,?,?)",
-                   (project, summary, json.dumps(identifiers, ensure_ascii=False), now))
         mode = "session" if _generic(meta) else "ai"
-        db.execute("INSERT OR REPLACE INTO project_links VALUES(?,?,?,?,?,?,?)",
-                   (wid, meta["workspace"], meta.get("device", ""),
-                    link["project"] if current else project, mode, confidence, now))
         if (not current or not profile or profile["summary"] != summary
                 or previous != identifiers or mode == "session"):
-            _save(center, db, action, project, wid=wid, source=meta)
+            _save(center, db, action, project, source=meta,
+                  link={"id": wid, "workspace": meta["workspace"], "device": meta.get("device", ""),
+                            "project": link["project"] if current else project, "mode": mode, "score": confidence, "updated": now},
+                  profile={"project": project, "summary": summary, "anchors": identifiers, "updated": now})
+        else:
+            db.execute("UPDATE project_links SET score=?,updated=? WHERE id=?", (confidence, now, wid))
+            db.execute("UPDATE project_profiles SET updated=? WHERE project=?", (now, project))
+        db.execute("DELETE FROM project_links WHERE mode='session' AND updated<?", (now - 1800,))
         if not current or (profile and profile["summary"] != summary):
             reason = {"create": "识别新项目", "match": "关联到已有项目", "keep": "更新项目摘要"}[action]
             if mode == "session":
@@ -692,9 +716,9 @@ def reassign(center, wid, target, previous):
                 raise ValueError("工作区归属已变化，请刷新")
             # A reset marker prevents replaying the previous assignment from
             # immutable historical events on the next restart.
-            db.execute("UPDATE project_links SET project=?,mode=?,score=NULL,updated=? WHERE id=?",
-                       (target, "fixed" if target else "reset", int(time.time()), wid))
-            _save(center, db, "fixed" if target else "reset", target or previous, wid=wid)
+            mode = "fixed" if target else "reset"
+            _save(center, db, mode, target or previous,
+                  link={**dict(link), "project": target, "mode": mode, "score": None, "updated": int(time.time())})
             record(db, "route", "fixed" if target else "reset",
                    "已指定项目" if target else "已解除绑定，等待下次自动识别",
                    PROJECT + (target or previous), meta=dict(link))
@@ -706,10 +730,6 @@ def separate(center, alias, previous):
     with center.lock, center.db() as db:
         if _aliases(db, center.options()).get(alias) != previous:
             raise ValueError("项目归属已变化，请刷新")
-        db.execute("DELETE FROM project_aliases WHERE alias=?", (alias,))
-        # Leave original workspace associations in place and protect them
-        # against an immediate repeat of the same automatic merge.
-        db.execute("UPDATE project_links SET mode='fixed',score=NULL WHERE project=? AND mode='ai'", (alias,))
         _save(center, db, "separate", previous, alias=alias)
         record(db, "route", "separate", f"已从 {previous} 分离 {alias}", PROJECT + alias)
         center._learning_epoch += 1

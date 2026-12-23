@@ -89,7 +89,7 @@ def capture(ledger, config=None):
     from .core.center import Center
     from .core.gateway_evidence import capture as capture_turn
 
-    event = Event.model_validate_json(sys.stdin.buffer.read(65536))
+    event = Event.model_validate_json(sys.stdin.buffer.read(160 * 1024))
     from .core.spaces import authorize, identity, owner_name, user_folder
 
     authorize(event.key)

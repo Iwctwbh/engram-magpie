@@ -11,18 +11,20 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
-from engram.paths import atomic_write_text
-
 from ..core import (
     activity,
     automation,
     gateway_evidence,
     journal,
+    journal_view,
     project_overview,
     projects,
+    reanalysis,
     recall,
     reclassification,
     routing,
+    sync_policy,
+    topic_report,
 )
 from ..core.center import Options, digest, sensitive
 from ._deps import same_origin
@@ -34,6 +36,13 @@ Scope = r"^[\w.-]+(?:/[\w.-]+)*$"
 class Note(BaseModel):
     text: str = Field(min_length=1, max_length=1500)
     scope: str = Field(default="global", pattern=Scope, max_length=256)
+
+
+class ToolResult(BaseModel):
+    call_id: str = Field(min_length=1, max_length=300)
+    text: str = Field(default="", max_length=1600)
+    state: Literal["observed", "error", "filtered", "missing"] = "observed"
+    truncated: bool = False
 
 
 class Event(BaseModel):
@@ -58,6 +67,12 @@ class Event(BaseModel):
     reply: str = Field(default="", max_length=10000)
     events: list[str] = Field(default_factory=list, max_length=8)
     call_ids: list[str] = Field(default_factory=list, max_length=32)
+    call_names: list[str] = Field(default_factory=list, max_length=32)
+    results: list[ToolResult] = Field(default_factory=list, max_length=8)
+    completion: Literal["", "success", "incomplete", "interrupted", "error"] = ""
+    reply_truncated: bool = False
+    reply_filtered: bool = False
+    tools_truncated: bool = False
     turn: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
     evidence_action: str = Field(default="", max_length=16)
     previous_user: str = Field(default="", max_length=500)
@@ -321,10 +336,67 @@ class RecoveryRequest(BaseModel):
     expected: str = Field(default="", max_length=64)
 
 
+class JournalQuery(BaseModel):
+    mode: Literal["all", "turns", "topics"] = "turns"
+    q: str = Field(default="", max_length=240)
+    event: str = Field(default="", max_length=256)
+    session: str = Field(default="", pattern="^(?:[0-9a-f]{64})?$")
+    topic: str = Field(default="", pattern="^(?:topic-[0-9a-f]{32})?$")
+    scope: str = Field(default="", max_length=256)
+    state: str = Field(default="", max_length=32)
+    offset: int = Field(default=0, ge=0, le=100000000)
+    refresh: bool = False
+
+
+@router.post("/journal/view")
+def view_events(request: Request, response: Response, selection: JournalQuery):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return journal_view.view(request.app.state.center, **selection.model_dump())
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.get("/journal/reports")
+def work_reports(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    state = request.app.state
+    with state.snapshots.lease() as snap:
+        return topic_report.latest(snap, state.derived_root)
+
+
+@router.post("/journal/rebuild")
+def rebuild_projection(request: Request):
+    state = request.app.state
+    if any(job.get()["status"] in job.busy_states for job in (state.dream_job, state.deepdream_job)):
+        raise HTTPException(409, "请在整理或审计任务结束后重建")
+    state.snapshots.refresh(force=True)
+    with state.snapshots.lease() as snap:
+        return {"events": snap.conn.execute("SELECT count(*) FROM memory_events").fetchone()[0],
+                "topics": len(snap.topics), "active": sum(n["status"] == "active" for n in snap.nodes),
+                "fingerprint": snap.fingerprint}
+
+
 @router.post("/journal/recover")
 def recover_turns(request: Request, change: RecoveryRequest):
     try:
         return journal.recover(request.app.state.center, **change.model_dump())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/journal/reanalyze")
+def history_status(request: Request, response: Response, extended: bool = False, refresh: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    if refresh:
+        request.app.state.snapshots.refresh()
+    return reanalysis.status(request.app.state.center, extended)
+
+
+@router.post("/journal/reanalyze")
+def analyze_events(request: Request, change: ClassificationRequest):
+    try:
+        return reanalysis.control(request.app.state.center, **change.model_dump())
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -367,21 +439,23 @@ def global_options(request: Request):
     path = request.app.state.global_options_path
     if not path.exists():
         return Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
-    return Options.model_validate_json(path.read_text("utf8")).model_copy(update={"routes": []})
+    return sync_policy.template(path)[0].model_copy(update={"routes": []})
 
 @router.api_route("/global-options", methods=["POST", "PUT"])
 @router.api_route("/global-options/", methods=["POST", "PUT"])
 def save_global_options(request: Request, options: Options):
-    path = request.app.state.global_options_path
-    template = options.model_copy(update={"inherit_global": False, "routes": []})
-    atomic_write_text(path, template.model_dump_json())
+    template = options.model_copy(update={"inherit_global": False, "routes": [], "sync_policy": "auto"})
+    try:
+        sync_policy.publish(request.app.state.center, template)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
     return template
 
 @router.api_route("/global-options/reset", methods=["POST", "PUT"])
 @router.api_route("/global-options/reset/", methods=["POST", "PUT"])
 def reset_global_options(request: Request):
     options = Options(dream=True, audit=True, dream_hours=24, audit_hours=24, inherit_global=False)
-    atomic_write_text(request.app.state.global_options_path, options.model_dump_json())
+    sync_policy.publish(request.app.state.center, options)
     return options
 
 @router.api_route("/global-options/follow", methods=["POST", "PUT"])
@@ -389,7 +463,8 @@ def reset_global_options(request: Request):
 def follow_global_options(request: Request):
     center = request.app.state.center
     with center.lock:
-        current = center.options().model_copy(update={"inherit_global": True})
+        current = center.options().model_copy(update={"inherit_global": True, "sync_policy": "auto"})
+        center.next_sync = 0
         center.put("options", current.model_dump_json())
         center._learning_epoch += 1
         effective = center.options()
@@ -517,14 +592,20 @@ def bridge(
             return {"state": c.propose(scope, event.text, event.text, "", origin="mcp")}
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-    if operation == "recall" and sensitive(event.text):
-        track("skipped")
-        return {"items": [], "context": ""}
+    if operation == "recall":
+        query = gateway_evidence.masked(event.text, 4000)
+        if not query:
+            track("skipped")
+            return {"items": [], "context": ""}
+        event = event.model_copy(update={"text": query})
     options = c.options()
     use_context = event.gateway and gateway_evidence.enabled(options)
+    flags = {"capture_context": use_context}
+    if use_context and options.archive_context:
+        flags["archive_context"] = True
     if operation == "recall" and not options.recall:
         track("disabled")
-        return {"items": [], "context": "", "capture_context": use_context}
+        return {"items": [], "context": "", **flags}
     plan = None
     if operation == "recall" and event.gateway:
         plan = recall.plan(c, options, scope, source, event.text, event.previous_user)
@@ -533,11 +614,11 @@ def bridge(
     result = c.search(event.text, scope, gateway=operation == "recall", scopes=scopes,
                       plan=plan, diagnostics=details)
     if operation == "recall":
-        result["capture_context"] = use_context
+        result.update(flags)
         if plan:
             result["log_ref"] = uuid4().hex
             details.update(topic=plan.topic, via=plan.via, trace=result["log_ref"])
-        hits = len(details.get("results", ()))
+        hits = len(details.get("results", ())) + len(details.get("topic_refs", ()))
         track("hit" if hits else "miss", hits, searched=scopes,
               matched=result.pop("matched", []), **details)
         state.search_bus.publish({
