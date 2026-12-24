@@ -7,7 +7,8 @@ PAGE = 20
 
 
 def _part(card):
-    return {k: card[k] for k in ("id", "scope", "ticket", "title", "status", "kind", "updated", "sessions")}
+    return {k: card[k] for k in ("id", "scope", "ticket", "title", "status", "kind", "updated", "sessions",
+                                  "open_items", "resolved_items")}
 
 
 def _title(p):
@@ -146,7 +147,8 @@ def view(center, *, mode, q="", event="", session="", topic="", scope="", state=
                 cards = [c for c in cards if c["scope"] == scope]
             if q:
                 cards = [c for c in cards if q.casefold() in c["summary"].casefold()
-                         or q in c["id"] or any(q.casefold() in p["text"].casefold() for p in c["points"])]
+                         or q in c["id"] or any(q.casefold() in (p["text"] + " " + p.get("subject", "")).casefold()
+                                                for p in c["points"])]
             cards.sort(key=lambda c: (-c["updated"], c["id"]))
             return {**header, "total": len(cards),
                     "rows": [{**_part(c), "count": len(c["sources"]), "summary": c["summary"]}

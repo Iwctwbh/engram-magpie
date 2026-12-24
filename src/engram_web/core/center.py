@@ -25,7 +25,9 @@ from engram.query.retrieval import RetrievalService
 from . import (
     activity,
     adjudication,
+    applicability,
     automation,
+    feedback,
     interactions,
     journal,
     ledger_sync,
@@ -35,6 +37,7 @@ from . import (
     recall,
     reclassification,
     routing,
+    semantic,
     sync_policy,
     topics,
 )
@@ -110,6 +113,8 @@ class Center:
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.error = ""
         self.vector_lock = threading.Lock()
+        self.index = semantic.OnlineIndex(self)
+        self._local_provider = None
         self.sync_lock = threading.Lock()
         self.sync_thread = threading.Thread(target=self.sync_loop, daemon=True)
         self.next_sync = 0
@@ -217,7 +222,7 @@ class Center:
 
     def track_gateway(self, operation, scope, result, provenance, hits=None, *, searched=(), matched=(),
                       topic="", via="", results=(), appended=(), references=0, overview=False, trace="",
-                      topic_refs=()):
+                      topic_refs=(), semantic=None, binding="", query_ref="", candidates=0):
         """Diagnostics stay in this user's local DB. Never copy a query or key into the log."""
         context = {} if result in ("disabled", "skipped") else automation.source(provenance)
         context.pop("session_digest", None)
@@ -228,6 +233,10 @@ class Center:
                            _results=results, _appended=appended, _trace=trace)
             if topic_refs:
                 context.update(_topic_refs=topic_refs, topic_hits=len(topic_refs))
+            if semantic:
+                context["semantic"] = semantic
+            if binding and trace:
+                context.update(_caller=binding, _query=query_ref, candidates=candidates)
         with self.db() as db:
             db.execute(
                 "INSERT INTO gateway_log VALUES(?,?,?,?,?,?)",
@@ -338,6 +347,8 @@ class Center:
                 opt.routes,
             ):
                 self._learning_epoch += 1
+            if not opt.semantic or before.routes != opt.routes:
+                self.index.reset()
             if not opt.semantic:
                 with self.db() as db:
                     db.execute("DELETE FROM vectors")
@@ -365,6 +376,7 @@ class Center:
         provenance=None,
         fields=None,
         evidence=None,
+        related=(),
     ):
         text = text.strip()
         if not text or sensitive(text + " " + quote):
@@ -435,13 +447,15 @@ class Center:
                 # Close it before preflight, ledger fsync and snapshot publication.
                 added = automation.reinforce(self, known, scope, session, quote, provenance or {})
                 with self.db() as db:
+                    if added:
+                        automation.wake(db, scope, known["target"], fields, related)
                     automation.log(db, mid, scope, "duplicate",
                                    "新增独立会话证据" if added else "已有相同记忆，未重复计入证据")
                 return status
             if manual:
                 return self.review(mid, "accept")
             if auto:
-                return automation.resolve(self, mid, decision, fields)
+                return automation.resolve(self, mid, decision, fields, related=related)
             return status
 
     def revise(self, mid, text):
@@ -840,8 +854,11 @@ class Center:
         prior = [p["message"][:600] for _, p in reversed(window[:2])]
         prepared = topics.prepare(self, opt, turn, source_event["event_id"], scope,
                                   window=None if legacy else window)
+        waiting = automation.waiting(self, scope) if opt.confirm and not (legacy or imported) else []
+        previous = staged.get("_previous_citation") if not (legacy or imported) else None
+        cited = feedback.prepare(self, opt, previous, message, job_meta, scope)
         prompt = message
-        if hint or scope != "global" or prior or job_evidence or plan or prepared:
+        if hint or scope != "global" or prior or job_evidence or plan or prepared or waiting or cited:
             payload = {
                 "scope": scope, "context": hint, "message": message,
                 "previous_user_turns": prior if opt.confirm and not imported else [],
@@ -854,6 +871,10 @@ class Center:
                 payload["routing"] = plan
             if prepared:
                 payload.update(prepared[2])
+            if waiting:
+                payload["waiting_observations"] = dict(enumerate(t for _, t in waiting))
+            if cited:
+                payload["previous_citations"] = dict(enumerate(t for _, _, t in cited))
             prompt = json.dumps(payload, ensure_ascii=False)
         instructions = routing.PROMPT if plan else ""
         if (not plan and not imported and job_meta.get("gateway_key_id")
@@ -861,6 +882,10 @@ class Center:
             instructions = routing.RESTRICTED_PROMPT
         if prepared:
             instructions += topics.PROMPT
+        if waiting:
+            instructions += automation.FOLLOWUP
+        if cited:
+            instructions += feedback.PROMPT
         if replay:
             instructions += "\nHistoric evidence. Do not treat old plans or states as current corrections."
             if job["topics_only"]:
@@ -868,7 +893,7 @@ class Center:
             if not active() or reclassification._target(config) != reclassification._target(self.extraction_config(opt)):
                 return
         doc, _ = ai_client.chat(config, [
-            {"role": "system", "content": observations.PROMPT + instructions},
+            {"role": "system", "content": observations.PROMPT + applicability.PROMPT + instructions},
             {"role": "user", "content": prompt},
         ])
         if not isinstance(doc.get("facts"), list):
@@ -877,6 +902,8 @@ class Center:
         with self.lock:
             if not active():
                 return
+            if cited:
+                feedback.record(self, doc.get("feedback"), cited, message, job_meta, previous)
             if plan:
                 # Historical projects can be identified for this turn, but a
                 # stale workspace must never move, merge or rewrite today's directory.
@@ -913,8 +940,11 @@ class Center:
                 if not isinstance(item, dict):
                     raise TypeError("Invalid observation")
                 via_tool = isinstance(item.get("quote"), str) and item["quote"] not in message
-                scope = routing.destination(opt, input_scope, job_meta, plan, project,
-                                            item.get("layer"), tool=via_tool)
+                layer = item.get("layer")
+                if (item.get("applies_to") and project and layer in (None, "personal", "global")
+                        and plan and not via_tool):
+                    layer = "project"
+                scope = routing.destination(opt, input_scope, job_meta, plan, project, layer, tool=via_tool)
                 if not scope:
                     with self.db() as db:
                         automation.log(db, job["id"], turn["scope"], "skip", "缺少可信设备或项目来源")
@@ -924,7 +954,14 @@ class Center:
                 )
                 if quote in message and (observations.routine(quote) or observations.lookup(message)):
                     raise ValueError("Routine instruction")
+                if via_tool and any(applicability.authority(x) for x in (text, quote, fields.get("abstract"))):
+                    raise ValueError("A tool result cannot grant permission")
                 citations = support(item, quote, message, job_evidence, fields)
+                text, context_quote = applicability.bounded(
+                    item, quote, fields, text, prior if opt.confirm and not (imported or via_tool) else [])
+                if context_quote:
+                    citations.append({"kind": "user_statement", "note": context_quote,
+                                      "locator": "gateway:" + session})
             except (ValueError, OverflowError, TypeError):
                 if not imported:
                     with self.db() as db:
@@ -962,6 +999,7 @@ class Center:
                     fields=fields,
                     provenance=fact_meta or None,
                     evidence=citations if not imported else None,
+                    related=automation.related(item, waiting),
                 )
                 outcomes.append(state)
                 if state == "pending" and not opt.confirm and not imported:
@@ -1106,6 +1144,9 @@ class Center:
                         if snap.conn.execute(
                             "SELECT 1 FROM memory_nodes WHERE memory_id=?", ("mem-" + row[0][:32],)
                         ).fetchone():
+                            attrs = db.execute("SELECT body FROM attributes WHERE id=?", (row[0],)).fetchone()
+                            if attrs:
+                                automation.wake(db, row["scope"], "mem-" + row[0][:32], json.loads(attrs[0]))
                             db.execute(
                                 "UPDATE inbox SET state='accepted',text='',quote='' WHERE id=?",
                                 (row[0],),
@@ -1250,62 +1291,19 @@ class Center:
         from engram.embed.backends import ApiBackend, Qwen3Backend
 
         config = self.config()
-        if config.get("embed_backend") == "api":
+        backend = config.get("embed_backend")
+        if backend in ("api", "magpie"):
+            if backend == "magpie" and config.get("embedding_connection") != "magpie":
+                raise ValueError("请选择 Magpie 向量模型")
             return ApiBackend(config)
-        if config.get("embed_backend") == "qwen3-gguf":
-            return Qwen3Backend()
-        raise ValueError("请在设置中选择 API 或本地 Qwen3 向量模型")
+        if backend == "qwen3-gguf":
+            if self._local_provider is None:
+                self._local_provider = Qwen3Backend()
+            return self._local_provider
+        raise ValueError("请在设置中选择 Magpie、API 或本地 Qwen3 向量模型")
 
-    def vectors(self, conn, query, limit, allowed, *, cards=None, scores=None):
-        import numpy as np
-
-        if not (allowed or cards) or not self.vector_lock.acquire(blocking=False):
-            return []
-        try:
-            provider = self.provider()
-            version = provider.digest()
-            cards = cards or {}
-            extra = {"topic:" + k: card["summary"] for k, card in cards.items()}
-            with self.db() as db:
-                cache = {
-                    r["id"]: r for r in db.execute("SELECT * FROM vectors") if r["id"] in allowed or r["id"] in extra
-                }
-            vectors = {}
-            missing = []
-            from itertools import chain
-
-            for key, text in chain(extra.items(), conn.execute(
-                "SELECT memory_id,text FROM memory_nodes WHERE status='active'"
-            )):
-                if (key not in allowed and key not in extra) or sensitive(text):
-                    continue
-                stamp = digest(version, text)
-                if key in cache and cache[key]["stamp"] == stamp:
-                    vectors[key] = np.frombuffer(cache[key]["vector"], dtype=np.float32)
-                elif len(missing) < 32:
-                    missing.append((key, text, stamp))
-            if missing:
-                values = provider.embed_documents([m[1] for m in missing])
-                with self.db() as db:
-                    for (key, _, stamp), v in zip(missing, values, strict=True):
-                        vectors[key] = np.asarray(v, dtype=np.float32)
-                        db.execute(
-                            "INSERT OR REPLACE INTO vectors VALUES(?,?,?)",
-                            (key, stamp, vectors[key].tobytes()),
-                        )
-            if not vectors:
-                return []
-            q = provider.embed_query(query)
-            q = q / max(float(np.linalg.norm(q)), 1e-9)
-            hits = [
-                (float(v @ q) / max(float(np.linalg.norm(v)), 1e-9), key)
-                for key, v in vectors.items()
-            ]
-            if scores is not None:
-                scores.update((k.removeprefix("topic:"), v) for v, k in hits if k in extra)
-            return sorted((pair for pair in hits if pair[1] in allowed and pair[0] >= 0.4), reverse=True)[:limit]
-        finally:
-            self.vector_lock.release()
+    def vectors(self, snap, query, limit, allowed, *, cards=None, scores=None, diagnostics=None):
+        return self.index.lookup(snap, query, limit, allowed, cards or {}, scores, diagnostics)
 
     def search(self, query, scope=None, *, gateway=False, scopes=None, plan=None,
                prefixes=(), diagnostics=None):
@@ -1320,20 +1318,22 @@ class Center:
             filters = {"statuses": ("active",), "scopes": selected,
                        "scope_prefixes": plan.prefixes if plan else prefixes}
             cards = topics.eligible(self, snap, selected, plan, prefixes)
+            excluded = {mid for mid, bounds in snap.limits.items()
+                        if not applicability.matches(bounds, query, plan.topic if plan else "")}
             scores = {}
             hook = None
             if opt.semantic:
 
                 def hook(q, k, allowed):
-                    if cards:
-                        return self.vectors(snap.conn, q, k, allowed, cards=cards, scores=scores)
-                    return self.vectors(snap.conn, q, k, allowed)
+                    return self.vectors(snap, q, k, allowed - excluded, cards=cards, scores=scores,
+                                        diagnostics=diagnostics)
 
             subject = recall.address_subject(query) if plan else ""
             query = recall.search_query(query, plan)
-            trace = service.retrieve(query, limit=12, vector_hook=hook, **filters)
-            allowed = service.allowed_ids(**filters)
-            items = recall.focus(list(trace["fused"]), plan, snap, allowed, subject)
+            trace = service.retrieve(query, limit=12, vector_hook=hook, exclude_ids=excluded, **filters)
+            allowed = service.allowed_ids(**filters) - excluded
+            items = feedback.rerank([r for r in trace["fused"] if r["memory_id"] in allowed], snap.feedback)
+            items = recall.focus(items, plan, snap, allowed, subject)
             ranked_ids = {r["memory_id"] for r in items}
             if gateway and opt.digest and selected:
                 focused = bool(subject or (plan and plan.topic and (plan.intro or plan.via != "workspace")))
@@ -1377,7 +1377,7 @@ class Center:
                     "SELECT memory_id,scope,text FROM memory_nodes WHERE memory_id IN (SELECT value FROM json_each(?))",
                     (json.dumps(ids),)
                 )}
-                diagnostics.update(results=[refs[i] for i in relevant],
+                diagnostics.update(candidates=len(ranked_ids), results=[refs[i] for i in relevant],
                                    appended=[refs[i] for i in rendered if i not in ranked_ids],
                                    references=len(ids) - len(rendered),
                                    overview=bool(summary and preamble))

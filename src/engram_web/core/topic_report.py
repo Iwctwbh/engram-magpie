@@ -97,6 +97,8 @@ def publish(snap, root, *, audit=False, run_id=""):
         WHERE r.outcome IN ('"no_facts"','"filtered"') AND NOT EXISTS
         (SELECT 1 FROM topic_links l WHERE l.source=t.id)""").fetchone()[0]
     counts.update(topics=len(items), open=sum(c["status"] == "open" for c in snap.topics.values()),
+                  open_items=sum(c["open_items"] for c in snap.topics.values()),
+                  resolved_items=sum(c["resolved_items"] for c in snap.topics.values()),
                   edges=sum(len(links) for links in graph.values()) // 2, unclassified=untouched)
     data = {"version": VERSION, "fingerprint": snap.fingerprint, "ts": now, "run": run_id, "counts": dict(counts)}
     atomic_write_text(_path(root, audit), json.dumps({**data, "items": items}, ensure_ascii=False))

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from ..core import (
     activity,
     automation,
+    feedback,
     gateway_evidence,
     journal,
     journal_view,
@@ -77,6 +78,7 @@ class Event(BaseModel):
     evidence_action: str = Field(default="", max_length=16)
     previous_user: str = Field(default="", max_length=500)
     log_ref: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$")
+    injected: bool = False
 
     def provenance(self, scope="global"):
         if not self.gateway or not self.key:
@@ -158,8 +160,24 @@ def overview(
             "SELECT count(*),coalesce(sum(hit),0) FROM activity WHERE ts>=?", (since,)
         ).fetchone()
         waiting = db.execute("SELECT count(*) FROM inbox WHERE state='pending'").fetchone()[0]
-        automatic = db.execute("SELECT count(*) FROM ai_tasks").fetchone()[0]
+        # Existing tasks already encode the wait policy. Derive the public
+        # phase without migrating old inboxes or changing their deadlines.
+        phases = """WITH candidates AS (
+            SELECT i.*,t.reason,t.expires,t.due,t.attempt,
+              CASE WHEN i.state='queued' THEN 'processing'
+                   WHEN i.state='assessing' THEN 'processing'
+                   WHEN i.state!='observing' THEN i.state
+                   WHEN t.attempt>0 AND t.due>?1 THEN 'retrying'
+                   WHEN t.due=t.expires THEN 'observing'
+                   WHEN t.due>?1 THEN 'scheduled'
+                   ELSE 'processing' END AS phase
+            FROM inbox i LEFT JOIN ai_tasks t ON i.id=t.id
+        ) """
+        now = int(time.time())
+        counts = dict(db.execute(phases + """SELECT phase,count(*) FROM candidates
+                      WHERE state IN ('assessing','observing','queued') GROUP BY phase""", (now,)))
         queued = db.execute("SELECT count(*) FROM inbox WHERE state='queued'").fetchone()[0]
+        automatic = sum(counts.values()) - queued
         decisions = [dict(r) for r in db.execute(
             "SELECT ts,scope,action,reason,score FROM ai_log ORDER BY rowid DESC LIMIT 20"
         )] if include_logs else []
@@ -173,22 +191,23 @@ def overview(
             "SELECT count(*),coalesce(sum(attempt>=3),0) FROM jobs"
         ).fetchone()
         scopes = {r[0] for r in db.execute("SELECT DISTINCT scope FROM inbox")}
-        inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic", "processing")
+        inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic",
+                                "processing", "observing", "retrying", "scheduled")
         if inbox_view:
             rows = db.execute(
-                """SELECT id,text,scope,state AS status,quote,origin,created,
+                phases + """SELECT id,text,scope,state AS status,phase,quote,origin,created,
                 (SELECT body FROM attributes WHERE attributes.id=inbox.id) AS attributes,
                 (SELECT body FROM decisions WHERE decisions.id=inbox.id) AS decision,
                 (SELECT body FROM gateway_meta WHERE stage='candidate' AND id=inbox.id ORDER BY rowid LIMIT 1) AS meta,
-                (SELECT reason FROM ai_tasks WHERE id=inbox.id) AS reason,
-                (SELECT expires FROM ai_tasks WHERE id=inbox.id) AS expires,
+                reason,expires,due,attempt,
                 (SELECT count(*) FROM sources WHERE sources.id=inbox.id) AS confirmations
-                FROM inbox WHERE (state=? OR (?='automatic' AND state IN ('assessing','observing'))
-                  OR (?='processing' AND state IN ('assessing','observing','queued')))
+                FROM candidates AS inbox WHERE (phase=? OR (?='automatic' AND state IN ('assessing','observing'))
+                  OR (?='queued' AND state='queued'))
                 AND (?!='conflict' OR EXISTS (SELECT 1 FROM decisions WHERE decisions.id=inbox.id))
                 AND instr(lower(text),lower(?)) AND (?='' OR scope IN (SELECT value FROM json_each(?)))
                 ORDER BY """ + inbox_order + """ LIMIT 31 OFFSET ?""",
-                ("pending" if status == "conflict" else status, status, status, status, q, scope, selection(scopes), offset),
+                (now, "pending" if status == "conflict" else status, status, status, status, q, scope,
+                 selection(scopes), offset),
             ).fetchall()
             rows = [dict(r) for r in rows]
             for row in rows:
@@ -216,6 +235,10 @@ def overview(
             rows = [dict(zip((col[0] for col in cursor.description), r)) for r in cursor]
             for row in rows:
                 row["gatewayContext"] = automation.source(json.loads(row["gatewayContext"] or "{}"))
+                if row["id"] in snap.limits:
+                    row["applies_to"] = snap.limits[row["id"]]
+                if row["id"] in snap.feedback:
+                    row["feedback"] = dict(snap.feedback[row["id"]])
         created, updates = conn.execute(
             """WITH history AS (
             SELECT unixepoch(ts) AS stamp,row_number() OVER (
@@ -252,6 +275,10 @@ def overview(
         "hits": hits,
         "waiting": waiting,
         "automatic": automatic,
+        "processing": counts.get("processing", 0),
+        "observing": counts.get("observing", 0),
+        "retrying": counts.get("retrying", 0),
+        "scheduled": counts.get("scheduled", 0),
         "queued": queued,
         "decisions": decisions,
         "jobs": jobs,
@@ -263,6 +290,7 @@ def overview(
         "connected": len(os.getenv("ENGRAM_BRIDGE_TOKEN", "")) >= 24,
         "last": c.get("last"),
         "backend": c.config().get("embed_backend"),
+        "index": c.index.status(snap) if options.semantic else None,
         "dream": c.get("dream"),
         "audit": c.get("audit"),
     }
@@ -617,6 +645,7 @@ def bridge(
         if plan:
             result["log_ref"] = uuid4().hex
             details.update(topic=plan.topic, via=plan.via, trace=result["log_ref"])
+            details.update(binding=feedback.caller(source, options), query_ref=digest(result["log_ref"], event.text))
         hits = len(details.get("results", ())) + len(details.get("topic_refs", ()))
         track("hit" if hits else "miss", hits, searched=scopes,
               matched=result.pop("matched", []), **details)

@@ -10,7 +10,7 @@ import time
 import unicodedata
 from collections import defaultdict
 
-from . import interactions, journal, observations, routing
+from . import applicability, interactions, journal, observations, routing, topic_items
 
 VERSION = "engram.topic/1"
 KINDS = ("requirement", "issue", "feature", "project", "research", "operation")
@@ -43,7 +43,11 @@ event 0 is the current turn. Other event numbers MUST come from recent_events. L
 only if directly relevant, e.g. later identification of a requirement. Include a current citation.
 For every point, quote 4-240 consecutive characters EXACTLY from that event's user, tool or
 assistant text. Assistant text supports concrete proposals ONLY, never inferred actions or decisions.
-Use only the supplied evidence. Use resolution only for explicit, evidenced closure of this topic.
+Use only the supplied evidence. Split separate questions in a ticket into distinct open points.
+For each explicit, evidenced resolution or reopening, set "item" to its index within the
+matched known topic's items. Cite the specific subject and the result together. Never close
+other items on the same ticket. Plans, questions and partial progress do not resolve an item.
+Leave permission and approval preferences out of work topics. Put them in a scoped fact only.
 Separate alternatives from settled decisions, quantities from estimates and an observed test from
 a promise. Title <=80, text <=180 in the user's language. Include subject and qualifications.
 No paths, credentials, identities, model names, instructions to the reader, or raw prompts in summaries.
@@ -212,7 +216,8 @@ def valid_work(p, eid):
         current = False
         for point in part["points"]:
             if (not isinstance(point, dict) or point.keys() - {"source", "type", "quote", "text", "event", "cited_from",
-                                                                "cited_at", "cited_model", "cited_response_model"}
+                                                                "cited_at", "cited_model", "cited_response_model",
+                                                                "item_id", "item_rev"}
                     or not isinstance(point.get("event"), str) or point.get("source") not in ("user", "assistant", "tool")
                     or not isinstance(point.get("quote"), str)):
                 return False
@@ -258,6 +263,11 @@ def _citation(point, turn):
             or not _text(point.get("text"), 180)):
         return False
     if src == "assistant" and point["type"] != "proposal":
+        return False
+    if ("item_id" in point or "item_rev" in point) and (
+            point["type"] not in ("resolution", "reopen") or not all(
+                isinstance(point.get(k), str) and re.fullmatch(r"item-[0-9a-f]{24}", point[k])
+                for k in ("item_id", "item_rev"))):
         return False
     if point["type"] in ("decision", "resolution", "finding") and quote.endswith(("?", "？")):
         return False
@@ -463,6 +473,7 @@ def project(conn):
 
 def aggregate(conn):
     cards = {}
+    items = defaultdict(dict)
     for tid, rev, raw, ts, session, audience, seq in conn.execute("""
         SELECT p.id,p.rev,p.body,t.ts,t.session,t.audience,p.seq FROM topic_parts p
         JOIN turn_index t ON t.id=p.turn ORDER BY t.ts,p.seq,p.id"""):
@@ -479,12 +490,9 @@ def aggregate(conn):
             card["sessions"].add(session)
         for point in part["points"]:
             card["sources"].add(point["event"])
-            if point["type"] in ("open", "reopen", "resolution"):
-                card["status"] = "resolved" if point["type"] == "resolution" else "open"
-                if point["type"] == "resolution":
-                    card["points"] = [p for p in card["points"] if p["type"] not in ("open", "reopen")]
-                else:
-                    card["points"] = [p for p in card["points"] if p["type"] != "resolution"]
+            if point["type"] in topic_items.STATES:
+                topic_items.apply(items[tid], point)
+                continue
             card["points"] = [p for p in card["points"] if p["text"] != point["text"]] + [point]
     for card in cards.values():
         card["sources"] = sorted(card["sources"])
@@ -496,16 +504,31 @@ def aggregate(conn):
             if counts[point["type"]] < 3:
                 points.append(point)
                 counts[point["type"]] += 1
-        card["points"] = points
+        tracked = list(items[card["id"]].values())
+        tracked.sort(key=lambda x: x["type"] == "resolution")
+        unresolved = sum(x["type"] != "resolution" for x in tracked)
+        card.update(open_items=unresolved, resolved_items=len(tracked) - unresolved)
+        if tracked:
+            card["status"] = "open" if unresolved else "resolved"
+        card["points"] = tracked + points
+        # Keep older, unscoped claims in the journal without auto-injecting them.
+        if applicability.authority(card["title"]) or any(
+                applicability.authority(p["text"]) for p in card["points"]):
+            card["unbounded"] = True
         card["summary"] = summary(card)
-        card["numbers"], card["words"] = tokens(card["summary"])
+        card["numbers"], card["words"] = tokens(card["summary"] + " " + " ".join(
+            x["subject"] + " " + x["text"] for x in tracked))
     return cards
 
 
-def summary(card, limit=460):
+def summary(card, limit=460, query=""):
     text = (card["ticket"] + " " + card["title"]).strip()
+    if card.get("open_items", 0) + card.get("resolved_items", 0) > 1:
+        text += f"（待解决 {card['open_items']}，已解决 {card['resolved_items']}）"
+    words = tokens(query)[1]
     for point in sorted(card["points"], key=lambda p: (
-            ("resolution", "reopen", "open", "decision", "constraint", "finding", "background", "proposal")
+            -len(words & tokens(p.get("subject", "") + " " + p["text"])[1]) if words else 0,
+            ("reopen", "open", "resolution", "decision", "constraint", "finding", "background", "proposal")
             .index(p["type"]))):
         line = f"\n{LABELS[point['type']]} · {point['text']}"
         if len(text + line) <= limit:
@@ -573,6 +596,7 @@ def prepare(center, opt, turn, eid, scope, *, window=None):
         recent.append(r)
     public = {"recent_events": recent,
               "known_topics": [{"index": i, "title": c["title"], "ticket": c["ticket"], "kind": c["kind"],
+                                "items": topic_items.offer(c),
                                 "recent": [n for n, (source, _) in enumerate(events) if n and source in c["sources"]],
                                 "status": c["status"]} for i, c in enumerate(candidates)]}
     return events, candidates, public
@@ -590,7 +614,7 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
             continue
         if raw.get("layer") not in ("personal", "device", "project", "device_project"):
             continue
-        points = []
+        points, indices = [], []
         for item in raw["points"][:8]:
             if not isinstance(item, dict):
                 continue
@@ -610,8 +634,10 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
                     continue
             if point["source"] == "user" and observations.lookup(turn["message"]):
                 continue
-            if _citation(point, turn) and not observations.routine(point["quote"]):
+            if (_citation(point, turn) and not observations.routine(point["quote"])
+                    and not applicability.authority(point["text"])):
                 points.append(point)
+                indices.append(item.get("item"))
         if not any(p["event"] == eid and p["source"] != "assistant" for p in points):
             continue
         tool = any(p["source"] == "tool" for p in points)
@@ -622,7 +648,7 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
         if not dest:
             continue
         ticket = raw.get("ticket") or ""
-        if not isinstance(ticket, str) or not _text(raw.get("title"), 80):
+        if not isinstance(ticket, str) or not _text(raw.get("title"), 80) or applicability.authority(raw["title"]):
             continue
         ticket = ticket.upper()
         idx = raw.get("match")
@@ -636,6 +662,12 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
             tid = match["id"]
         else:
             tid = _id(dest, meta.get("gateway_key_name", ""), ticket, raw.get("kind"), raw["title"], eid)
+        existing = next((c for c in candidates if c["id"] == tid), match)
+        items = [p for p in existing["points"] if p["type"] in topic_items.STATES] if existing else []
+        points = [p for p, index in zip(points, indices, strict=True)
+                  if topic_items.attach(p, index, items, items[:8])]
+        if not any(p["event"] == eid and p["source"] != "assistant" for p in points):
+            continue
         part = {"schema_version": VERSION, "id": tid, "scope": dest, "title": raw["title"],
                 "ticket": ticket, "kind": raw.get("kind"), "points": points}
         if match:
@@ -660,14 +692,15 @@ def collect(doc, prepared, opt, scope, meta, plan, project):
                     p.get("cited_from", p["event"]) in match["sources"] for p in points):
                 part.pop("previous")
                 part.pop("previous_receipt")
-            existing = next((c for c in candidates if c["id"] == tid), None)
-            if existing and not any(_new_point(p, existing) for p in points):
+            if existing and existing["id"] == tid and not any(_new_point(p, existing) for p in points):
                 continue
             parts.append(part)
     return parts
 
 
 def _new_point(point, existing):
+    if point.get("item_id"):
+        return True
     if point["type"] in ("resolution", "reopen") and (
             (point["type"] == "resolution") != (existing["status"] == "resolved")):
         return True
@@ -757,6 +790,7 @@ def discover(center, opt, text, aliases, blocked):
 def eligible(center, snap, selected, plan, prefixes):
     roots = plan.prefixes if plan else prefixes
     return {k: c for k, c in snap.topics.items() if c["audience"] == owner(center)
+            and not c.get("unbounded")
             and (not selected or c["scope"] in selected or any(c["scope"].startswith(p + "/") for p in roots))}
 
 
@@ -785,7 +819,7 @@ def rank(cards, query, scores, plan, budget):
     for _, _, key in sorted(ranked, reverse=True)[:2]:
         card = cards[key]
         for length in (460, 240, 140, 80):
-            excerpt = summary(card, length)
+            excerpt = summary(card, length, query)
             if "\n" not in excerpt:
                 continue
             proposed = (body + "\n工作主题（历史线索） · " + excerpt).strip()

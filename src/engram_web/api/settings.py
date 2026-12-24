@@ -16,7 +16,7 @@ from engram.connections import public_connection, resolve_connection, valid_url
 from engram.machine_config import hydrate, raw, save
 from engram.provenance import config_lock, machine_slug
 
-from ..core import magpie, reclassification
+from ..core import magpie, reclassification, semantic
 from ._deps import same_origin
 
 router = APIRouter(prefix="/api/settings")
@@ -180,6 +180,7 @@ def save_settings(body: Values, request: Request, response: Response):
         data, revision = read_config(request.app.state.config_path)
         if revision != body.revision:
             raise HTTPException(409, "配置已被其他窗口修改，请重新打开设置后编辑")
+        before = semantic.provider_signature(data)
         if body.connections is not None:
             old = {p['id']: p for p in data.get('connections', [])}
             merged = []
@@ -228,6 +229,8 @@ def save_settings(body: Values, request: Request, response: Response):
         response.headers["Cache-Control"] = "no-store"
         result = view(request)
     reclassification.pause_if_changed(request.app.state.center)
+    if before != semantic.provider_signature(data):
+        request.app.state.center.index.reset()
     return result
 
 

@@ -125,6 +125,9 @@ class Snapshot:
     nodes_by_id: dict[str, dict] = field(default_factory=dict)
     all_nodes_by_id: dict[str, dict] = field(default_factory=dict)
     topics: dict[str, dict] = field(default_factory=dict)
+    documents: dict = field(default_factory=dict)
+    limits: dict = field(default_factory=dict)
+    feedback: dict = field(default_factory=dict)
     # lease bookkeeping (review §13.2): guarded by the owning Snapshots
     # lock. A leased snapshot's connection stays open across ANY number
     # of refreshes; an unleased retired one is reclaimed immediately.
@@ -152,6 +155,8 @@ def _build_graph(conn: sqlite3.Connection, snap: Snapshot,
         " FROM memory_nodes").fetchall()
 
     def node_from(row) -> dict:
+        from .applicability import policy
+
         (mid, mtype, scope, text, level, status, conf, imp, recorded_at,
          last_recalled, recall_count, usage_count, adopted, semantic_key,
          payload_json) = row
@@ -159,6 +164,9 @@ def _build_graph(conn: sqlite3.Connection, snap: Snapshot,
             payload = json.loads(payload_json) or {}
         except (ValueError, TypeError):
             payload = {}
+        bounds = policy(payload)
+        if bounds is not None:
+            snap.limits[mid] = bounds
         vol = payload.get("volatility", "medium")
         s = scored.get(mid)
         hl_days = float(s["half_life"]["days"]) if s else 30.0
@@ -362,9 +370,11 @@ class Snapshots:
                 )
                 _build_graph(conn, snap, self.ledger_dir,
                              derived_override=self.derived_root)
-                from . import topics
+                from . import feedback, semantic, topics
 
                 snap.topics = topics.project(conn)
+                snap.documents = semantic.documents(snap)
+                snap.feedback = feedback.project(snap)
                 # The builder owns the connection until publication succeeds.
                 # A concurrent close invalidates this private generation.
                 snap.conn = _SharedConn(conn)

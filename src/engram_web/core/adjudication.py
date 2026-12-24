@@ -63,6 +63,9 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
 
     fields = fields or {}
     with center.state.snapshots.lease() as snap:
+        boundary = fields.get("applies_to")
+        excluded = ({mid for mid in snap.all_nodes_by_id if snap.limits.get(mid) != boundary}
+                    if boundary else set(snap.limits))
         if opt.confirm:
             # Synced facts have no local inbox receipt. An exact match still
             # needs an active target to attach evidence from a new session.
@@ -71,7 +74,7 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
                    AND valid_from IS ? AND valid_until IS ? LIMIT 1""",
                 (scope, text, fields.get("valid_from"), fields.get("valid_until")),
             ).fetchone()
-            if exact:
+            if exact and exact[0] not in excluded:
                 return {"kind": "active", "target": exact[0], "old": text,
                         "relation": "equivalent", "auto": False}
         service = RetrievalService(
@@ -81,12 +84,21 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
         if opt.semantic:
 
             def hook(q, k, allowed):
-                return center.vectors(snap.conn, q, k, allowed)
+                return center.vectors(snap, q, k, allowed)
 
         hits = service.retrieve(
-            text, statuses=("active",), scopes=[scope], limit=8, vector_hook=hook
+            text, statuses=("active",), scopes=[scope], limit=8, vector_hook=hook, exclude_ids=excluded
         )["fused"]
         existing = {r["memory_id"]: r["text"] for r in hits}
+        fresh = (previous or {}).get("fresh_id")
+        if revisit and fresh:
+            new = snap.conn.execute(
+                "SELECT text FROM memory_nodes WHERE memory_id=? AND scope=? AND status='active' "
+                "AND (valid_from IS NULL OR julianday(valid_from)<=julianday('now')) "
+                "AND (valid_until IS NULL OR julianday(valid_until)>=julianday('now'))", (fresh, scope)
+            ).fetchone()
+            if new:
+                existing[fresh] = new[0]
         owner = observations.holder(snap.conn, scope, fields)
         if owner and owner[5] == "active":
             existing[owner[0]] = owner[1]
@@ -99,10 +111,12 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
             ):
                 existing[mid] = body
         for mid, body in snap.conn.execute(
-            "SELECT memory_id,text FROM memory_nodes WHERE scope=? AND status='active' ORDER BY sequence DESC LIMIT 6",
+            "SELECT memory_id,text FROM memory_nodes WHERE scope=? AND status='active' "
+            "ORDER BY julianday(recorded_at) DESC,sequence DESC,memory_id LIMIT 6",
             (scope,),
         ):
             existing[mid] = body
+        existing = {mid: body for mid, body in existing.items() if mid not in excluded}
         details = {}
         if existing:
             params = ",".join("?" for _ in existing)
@@ -117,6 +131,8 @@ def classify(center, config, opt, scope, text, quote, fields=None, *, provenance
                 }
                 stored = item.get("gateway_context") or {}
                 details[mid].update(context(stored))
+                if mid == fresh:
+                    details[mid]["new_evidence"] = True
                 for field in ("device", "workspace"):
                     incoming = (provenance or {}).get(field)
                     if incoming and stored.get(field):

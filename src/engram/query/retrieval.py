@@ -131,7 +131,7 @@ class RetrievalService:
                  scopes: list[str] | None = None,
                  scope_prefixes: list[str] | tuple[str, ...] | None = None,
                  vector_hook=None, k: float = RRF_K,
-                 plan_fn=None, include_all_candidates: bool = False) -> dict:
+                 plan_fn=None, include_all_candidates: bool = False, exclude_ids=()) -> dict:
         """Run the skeleton pipeline and return a RetrievalTrace.
 
         ``plan_fn`` (P2-2.4, §12.1): an injected AI query-planner hook
@@ -155,6 +155,8 @@ class RetrievalService:
         if len(query.strip()) > self.config.max_query_chars:
             raise ValueError(f"query exceeds {self.config.max_query_chars} characters")
         allowed = self.allowed_ids(statuses=statuses, scopes=scopes, scope_prefixes=scope_prefixes)
+        # An application's evidence boundary may only shrink visibility.
+        allowed.difference_update(exclude_ids)
         plan, planner_block = planning.plan_query(query, plan_fn)
         providers: dict[str, list[str]] = {}
         seed_info: dict[str, dict] = {"fts": {}, "vector": {}}

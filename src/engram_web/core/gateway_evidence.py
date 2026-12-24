@@ -9,7 +9,7 @@ import re
 import secrets
 import time
 
-from . import interactions, recall, routing
+from . import feedback, interactions, recall, routing
 from .center import digest, sensitive
 
 TTL = 1800
@@ -156,6 +156,7 @@ def stage(center, event, scope):
                 data["source"]["_turn_scope"] = routing.turn_scope(scope, options, data["source"])
             if event.log_ref:
                 data["source"]["_trace"] = event.log_ref
+                data["source"]["_injected"] = event.injected
         elif event.evidence_action == "resume":
             matches = [
                 (row["session"], data) for row in db.execute(
@@ -245,6 +246,7 @@ def capture(center, event, scope):
         interaction = interactions.record(data, event) if archive else None
         if interaction:
             evidence = interactions.evidence(interaction, session or digest(event.key, query))
+        feedback.acknowledge(center, event, source, query, options)
         status = center.enqueue(scope, query, session, provenance=source, evidence=evidence,
                                 interaction=interaction)
         if event.turn and status != "full":

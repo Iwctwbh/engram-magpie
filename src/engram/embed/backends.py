@@ -298,13 +298,14 @@ class ApiBackend:
             if self.connection.get('api_key'): headers['Authorization'] = 'Bearer ' + self.connection['api_key']
             req = urllib.request.Request(self.url + '/embeddings', data=json.dumps({'model': self.model, 'input': chunk, 'encoding_format': 'float'}).encode(), headers=headers)
             try:
-                with opener.open(req, timeout=60) as r:
+                with opener.open(req, timeout=getattr(self, "request_timeout", 60)) as r:
                     raw = r.read(16_000_001)
                 if len(raw) > 16_000_000: raise ValueError('向量 API 响应过大')
                 rows = json.loads(raw)['data']
                 if sorted(x['index'] for x in rows) != list(range(len(chunk))): raise ValueError('向量 API 返回的序号不完整')
                 vectors.extend(x['embedding'] for x in sorted(rows, key=lambda x:x['index']))
             except urllib.error.HTTPError as e:
+                e.close()
                 raise ValueError(f'向量 API 请求失败（HTTP {e.code}）') from None
             except (urllib.error.URLError, TimeoutError):
                 raise ValueError('向量 API 无法连接或超时') from None

@@ -80,12 +80,15 @@ def _start(app):
     _recover_stale_dream_runs(app)
     state.watcher.start()
     state.center.thread.start()
+    state.center.index.thread.start()
     state.center.sync_thread.start()
 
 
 def _stop(app):
     state = app.state
     state.center.halt.set()
+    state.center.index.signal.set()
+    state.center.index.thread.join(timeout=3)
     state.center.thread.join(timeout=25)
     state.center.sync_thread.join(timeout=5)
     state.dream_job.close()
