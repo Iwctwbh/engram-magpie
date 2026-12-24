@@ -142,11 +142,14 @@ def overview(
         "alphabetical": "lower(text),id",
         "recall": "created DESC,id",
     }[sort]
+    # Sequence is optional and local to a writer. Compare instants across
+    # ledgers first. Missing record times sort last, independent of validity.
+    recent = "julianday(recorded_at) DESC,sequence DESC,memory_id"
     memory_order = {
-        "recent": "sequence DESC,memory_id",
-        "importance": "importance DESC,sequence DESC,memory_id",
-        "confidence": "confidence DESC,sequence DESC,memory_id",
-        "recall": "recall_count DESC,sequence DESC,memory_id",
+        "recent": recent,
+        "importance": "importance DESC," + recent,
+        "confidence": "confidence DESC," + recent,
+        "recall": "recall_count DESC," + recent,
         "alphabetical": "lower(text),memory_id",
     }[sort]
     with c.db() as db:
@@ -173,7 +176,7 @@ def overview(
         inbox_view = status in ("pending", "rejected", "queued", "duplicate", "conflict", "automatic", "processing")
         if inbox_view:
             rows = db.execute(
-                """SELECT id,text,scope,state AS status,quote,origin,
+                """SELECT id,text,scope,state AS status,quote,origin,created,
                 (SELECT body FROM attributes WHERE attributes.id=inbox.id) AS attributes,
                 (SELECT body FROM decisions WHERE decisions.id=inbox.id) AS decision,
                 (SELECT body FROM gateway_meta WHERE stage='candidate' AND id=inbox.id ORDER BY rowid LIMIT 1) AS meta,
